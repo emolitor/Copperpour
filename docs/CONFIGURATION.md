@@ -64,6 +64,28 @@ precedence over `KICAD_API_SOCKET` and discovery. See
 [IPC socket troubleshooting](TROUBLESHOOTING.md#kicad-ipc-socket-path-not-configured)
 for discovery and reconnection behavior.
 
+### A board open in another KiCad
+
+A configured `ipc_address` (or `KICAD_API_SOCKET`) is the only KiCad endpoint
+Copperpour talks to. A second KiCad serves its own socket, such as
+`/tmp/kicad/api-<pid>.sock` on macOS, so a board open only there is reported as
+not open. A refusal like that carries `ipc_board_discovery_hint` when other
+KiCad sockets exist. To let calls about a board find the KiCad that has it,
+turn on board discovery:
+
+```toml
+ipc_address = "ipc:///tmp/kicad/api.sock"
+ipc_board_discovery = true
+```
+
+The configured endpoint is still asked first, and its answer stands unless it
+proves the board is not open there. Only then are KiCad's other sockets asked.
+The one reporting exactly the requested board is used, and the result names it
+in `ipc_endpoint`. Two KiCads reporting the board are refused as
+`ambiguous_target`. The setting is off by default, so a configured address
+keeps meaning "this KiCad only". It has no effect when `ipc_address` is unset,
+since discovery then asks every socket anyway.
+
 For other server settings, see the
 [configuration reference](KICAD_INTEGRATION.md#configuration). Whether your
 MCP client needs `eager_toolsets` is in
