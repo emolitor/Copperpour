@@ -4,8 +4,9 @@ Load `pcb_copper` for the new live-only `edit_zone` tool. Before it, changing a
 zone's outline or priority meant `delete_zone` then `add_zone`, which takes a
 single polygon without holes and drops every setting `add_zone` does not expose.
 
-Call `list_zones` on the live board (`source: "ipc"`) and pass `board`, the
-zone's `uuid` and that `revision`, with at least one of:
+Call `list_zones` with `board_source: "live"` (its result then reads
+`source: "ipc"`) and pass `board`, the zone's `uuid` and that `revision`, with
+at least one of:
 
 - `outline`: `{outer: [{x, y}, ...], holes: [[{x, y}, ...], ...]}` in mm. It
   replaces the whole outline, so list existing holes again to keep them.
