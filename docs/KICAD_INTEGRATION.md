@@ -231,12 +231,20 @@ file is consumed and deleted.
 
 Shared import-safety checks run first in every mode: the supported copper stack,
 representable SMD and all-copper through-hole pads, routing rules, locked-routing
-inventory and zone representation. They retain main’s multilayer, both-side and
+inventory and zone representation. Non-plated holes are written as keep-out circles
+in their footprint's image, as KiCad's exporter writes them, and recorded in the
+manifest. They retain main’s multilayer, both-side and
 copper-plane support. Rule areas, custom `.kicad_dru` files, nonuniform per-layer
 pad geometry and other unsupported manifest features remain refused. A native
 exporter cannot bypass those checks. Custom rules are refused because neither
 exporter carries them to the router, so Copperpour cannot vouch for routes
-against them.
+against them. The exception is a rules file whose every rule constrains only an
+item a route never creates or changes. Each rule must hold only `annular_width`,
+`hole_size` or `silk_clearance` constraints, have no layer clause, and have a
+condition made only of `A.Type == 'Pad'` and `A.Pad_Type == '…'` tests joined by
+`&&`. The condition's text is matched, not evaluated. Such a file is accepted, its
+rule names and hash are recorded in the manifest, and the import refuses once the
+file has changed. The import's candidate DRC still checks every rule.
 
 | `native_bridge_mode` | Export order after shared checks |
 |---|---|

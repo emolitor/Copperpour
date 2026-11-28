@@ -4,8 +4,8 @@ use super::board::{rule_area_inventory, zone_inventory};
 use super::outline::closed_outline;
 use super::{
     class_name, CopperZoneModel, FootprintModel, LockedRouting, Manifest, ManifestComponent,
-    ManifestLayer, ManifestNet, ManifestNonCopperPad, ManifestPadstack, ManifestPin, PadShape,
-    PadstackKey, RuleAreaModel, RuleKey, Side, SupportedProfile, DSN_RESOLUTION,
+    ManifestHole, ManifestLayer, ManifestNet, ManifestNonCopperPad, ManifestPadstack, ManifestPin,
+    PadShape, PadstackKey, RuleAreaModel, RuleKey, Side, SupportedProfile, DSN_RESOLUTION,
     MANIFEST_SCHEMA_VERSION,
 };
 use anyhow::{bail, Context, Result};
@@ -107,7 +107,28 @@ pub(super) fn build_pcb(
                     y: pad.y_um,
                 })
                 .collect(),
-            keepouts: dsn::Keepouts(Vec::new()),
+            // `(keepout "" (circle signal <drill> <x> <y>))` on every signal
+            // layer, as KiCad's own Specctra export writes a non-plated hole.
+            keepouts: dsn::Keepouts(
+                footprint
+                    .holes
+                    .iter()
+                    .map(|hole| dsn::Keepout {
+                        kind: dsn::KeepoutKind::Normal,
+                        id_: String::new(),
+                        sequence_number: None,
+                        shape: dsn::Shape::Circle(dsn::Circle {
+                            layer: "signal".to_string(),
+                            diameter: hole.drill_um as f64,
+                            offset: Some(dsn::Point {
+                                x: hole.x_um,
+                                y: hole.y_um,
+                            }),
+                        }),
+                        rule: None,
+                    })
+                    .collect(),
+            ),
         })
         .collect();
 
@@ -474,6 +495,20 @@ pub(super) fn build_manifest(
                     pad_number: pad.number.clone(),
                     pad_uuid: pad.uuid.clone(),
                     layers: pad.layers.clone(),
+                })
+                .collect(),
+            holes: footprint
+                .holes
+                .iter()
+                .map(|hole| {
+                    let (x_nm, y_nm) = hole.position_nm();
+                    ManifestHole {
+                        pad_number: hole.number.clone(),
+                        pad_uuid: hole.uuid.clone(),
+                        x_nm,
+                        y_nm,
+                        drill_um: hole.drill_um,
+                    }
                 })
                 .collect(),
         })

@@ -120,7 +120,12 @@ async fn scenario(
     let board = case.join("board.kicad_pcb");
     std::fs::write(&board, source).unwrap();
     if custom_rules {
-        std::fs::write(board.with_extension("kicad_dru"), "(version 1)\n").unwrap();
+        // A clearance rule is one a route can break, so the export refuses.
+        std::fs::write(
+            board.with_extension("kicad_dru"),
+            "(version 1)\n(rule \"wide\" (constraint clearance (min 0.3mm)))\n",
+        )
+        .unwrap();
     }
     let output = case.join("board.dsn");
     let calls = Arc::new(AtomicUsize::new(0));

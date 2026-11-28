@@ -133,6 +133,33 @@ struct FootprintModel {
     /// exposed pad. KiCad's Specctra export leaves them out of the image, and
     /// so does this one; the manifest still lists them (#458).
     non_copper_pads: Vec<NonCopperPadModel>,
+    /// Non-plated holes, such as a key switch's locating pegs or a mounting
+    /// hole. KiCad's Specctra export writes each one as a keep-out circle in
+    /// the image, and so does this one; the manifest lists them.
+    holes: Vec<HoleModel>,
+}
+
+/// A non-plated hole: a keep-out to the router, part of the footprint the
+/// manifest is checked against.
+#[derive(Debug, Clone, PartialEq)]
+struct HoleModel {
+    /// KiCad's pad number, usually empty for a mechanical hole.
+    number: String,
+    uuid: String,
+    /// Position in the image, in the same frame and units as its pins.
+    x_um: f64,
+    y_um: f64,
+    drill_um: i64,
+}
+
+impl HoleModel {
+    /// The image position in whole nanometres, as the manifest records it.
+    fn position_nm(&self) -> (i64, i64) {
+        (
+            (self.x_um * 1_000.0).round() as i64,
+            (self.y_um * 1_000.0).round() as i64,
+        )
+    }
 }
 
 /// A pad on no copper layer: not routed, but part of the footprint the
@@ -254,7 +281,8 @@ type NetClassNames = BTreeMap<String, String>;
 /// 3 adds the copper-zone inventory, `zones` (#430).
 /// 4 adds each component's pads on no copper layer, `non_copper_pads` (#458).
 /// 5 adds the rule-area keep-out inventory, `rule_areas` (#81).
-pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 5;
+/// 6 adds each component's non-plated holes, `holes`.
+pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Manifest {
@@ -341,6 +369,10 @@ struct ManifestComponent {
     /// board on import. Absent before schema 4 (#458).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     non_copper_pads: Vec<ManifestNonCopperPad>,
+    /// Non-plated holes: image keep-outs in the DSN, checked against the
+    /// live board on import. Absent before schema 6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holes: Vec<ManifestHole>,
 }
 
 /// A pad on no copper layer, recorded but not routed (#458).
@@ -349,6 +381,17 @@ struct ManifestNonCopperPad {
     pad_number: String,
     pad_uuid: String,
     layers: Vec<String>,
+}
+
+/// A non-plated hole, written as an image keep-out and not routed.
+#[derive(Debug, Deserialize, Serialize)]
+struct ManifestHole {
+    pad_number: String,
+    pad_uuid: String,
+    /// Image position in nanometres, Specctra Y-up, as the DSN places it.
+    x_nm: i64,
+    y_nm: i64,
+    drill_um: i64,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -401,13 +444,24 @@ pub(crate) struct NonCopperPadIdentity {
     pub layers: Vec<String>,
 }
 
-/// A routed footprint of the live board: the side it sits on, its pins, and
-/// its pads on no copper layer.
+/// A non-plated hole as the manifest records it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct HoleIdentity {
+    pub pad_number: String,
+    pub pad_uuid: String,
+    pub x_nm: i64,
+    pub y_nm: i64,
+    pub drill_um: i64,
+}
+
+/// A routed footprint of the live board: the side it sits on, its pins, its
+/// pads on no copper layer, and its non-plated holes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveFootprint {
     pub side: &'static str,
     pub pins: Vec<PinIdentity>,
     pub non_copper_pads: Vec<NonCopperPadIdentity>,
+    pub holes: Vec<HoleIdentity>,
 }
 
 /// Import-owned snapshot model. No Rust boundary is generated or substituted.

@@ -2269,41 +2269,56 @@ fn a_bottom_footprints_image_is_the_unflipped_front_one() {
     );
 }
 
-/// An SMD pad of a bottom footprint is on B.Cu; one on F.Cu, the other
-/// side's copper, is refused rather than moved.
+/// An SMD pad of a bottom footprint on F.Cu, the far side's copper, is not
+/// moved: the front image carries it on B.Cu, which the back placement flips
+/// onto F.Cu, as it flips the footprint's own pads from F.Cu onto B.Cu. A
+/// front footprint's SMD pad on B.Cu is carried on B.Cu likewise. An SMD
+/// pad on an inner layer has no such place and is still refused.
 #[test]
-fn a_bottom_footprints_smd_pad_must_be_on_b_cu() {
-    let wrong_side = BOTTOM_SIDE.replacen(
+fn a_far_side_smd_pad_is_carried_on_the_image_back_layer() {
+    let far_side = BOTTOM_SIDE.replacen(
         r#"(layers "B.Cu" "B.Mask" "B.Paste")"#,
         r#"(layers "F.Cu" "B.Mask" "B.Paste")"#,
         1,
     );
-    assert_ne!(wrong_side, BOTTOM_SIDE);
-    let error = export_dsn(
+    assert_ne!(far_side, BOTTOM_SIDE);
+    let export = export_dsn(
         Path::new("board.kicad_pcb"),
-        &wrong_side,
+        &far_side,
         &native_fixture_rules(),
     )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("unsupported SMD pad") && error.contains("copper layers are [F.Cu]"),
-        "{error}"
-    );
-    // A front footprint's SMD pad on B.Cu is still refused.
+    .unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
+    assert!(manifest["padstacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|padstack| padstack["layers"] == serde_json::json!(["B.Cu"])));
     let front_on_back = FOUR_LAYERS.replacen(
         r#"(layers "F.Cu" "F.Mask" "F.Paste")"#,
         r#"(layers "B.Cu" "F.Mask" "F.Paste")"#,
         1,
     );
-    let error = export_dsn(
+    export_dsn(
         Path::new("board.kicad_pcb"),
         &front_on_back,
         &native_fixture_rules(),
     )
+    .unwrap();
+    let inner = FOUR_LAYERS.replacen(
+        r#"(layers "F.Cu" "F.Mask" "F.Paste")"#,
+        r#"(layers "In1.Cu" "F.Mask" "F.Paste")"#,
+        1,
+    );
+    assert_ne!(inner, FOUR_LAYERS);
+    let error = export_dsn(
+        Path::new("board.kicad_pcb"),
+        &inner,
+        &native_fixture_rules(),
+    )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("copper layers are [B.Cu]"), "{error}");
+    assert!(error.contains("copper layers are [In1.Cu]"), "{error}");
 }
 
 /// Freerouting 2.3.0 keeps every bottom placement and routes the bottom
@@ -2536,11 +2551,15 @@ fn an_unnumbered_pad_with_copper_is_still_refused() {
     );
 }
 
-/// Only an `smd` pad is set aside: a drilled pad on no copper layer
-/// (a mounting hole with its copper removed) is still refused.
+/// Only an `smd` pad is set aside as a paste aperture: an unnumbered plated
+/// pad on no copper layer is still refused, and a non-plated one is read as
+/// a hole, which needs a drill.
 #[test]
 fn a_drilled_pad_on_no_copper_layer_is_still_refused() {
-    for pad_type in ["np_thru_hole", "thru_hole"] {
+    for (pad_type, expected) in [
+        ("np_thru_hole", "non-plated hole of U1 has no drill"),
+        ("thru_hole", "footprint contains an unnumbered pad"),
+    ] {
         let drilled = PASTE_PADS.replacen(
             r#"(pad "" smd roundrect"#,
             &format!(r#"(pad "" {pad_type} roundrect"#),
@@ -2554,11 +2573,166 @@ fn a_drilled_pad_on_no_copper_layer_is_still_refused() {
         )
         .unwrap_err()
         .to_string();
-        assert!(
-            error.contains("footprint contains an unnumbered pad"),
-            "{pad_type}: {error}"
-        );
+        assert!(error.contains(expected), "{pad_type}: {error}");
     }
+}
+
+const TWO_RESISTORS: &str = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+
+/// R1's last pad, after which the hole fixtures add theirs.
+const R1_LAST_PAD: &str = "(uuid \"80cbeaee-444b-4a13-95c2-2c277db1ac17\")\n\t\t)";
+
+/// A 1.7 mm non-plated hole, as a stock key-switch footprint has.
+const R1_HOLE: &str = "\n\t\t(pad \"\" np_thru_hole circle\n\t\t\t(at 0 1.2)\n\t\t\t(size 1.7 1.7)\n\t\t\t(drill 1.7)\n\t\t\t(layers \"*.Cu\" \"*.Mask\")\n\t\t\t(uuid \"5a0c1e2d-3b4f-4a6b-8c7d-9e0f1a2b3c4d\")\n\t\t)";
+
+/// A stock M3 mounting hole: a footprint of one non-plated hole and no pad.
+const MOUNTING_HOLE: &str = "\t(footprint \"MountingHole:MountingHole_3.2mm_M3\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"44444444-4444-4444-8444-444444444444\")\n\t\t(at 90 40)\n\t\t(property \"Reference\" \"H1\"\n\t\t\t(at 0 -4 0)\n\t\t\t(layer \"F.SilkS\")\n\t\t\t(uuid \"44444444-4444-4444-8444-444444444445\")\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1 1)\n\t\t\t\t\t(thickness 0.15)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t\t(pad \"\" np_thru_hole circle\n\t\t\t(at 0 0)\n\t\t\t(size 3.2 3.2)\n\t\t\t(drill 3.2)\n\t\t\t(layers \"*.Cu\" \"*.Mask\")\n\t\t\t(uuid \"44444444-4444-4444-8444-444444444446\")\n\t\t)\n\t)\n";
+
+/// The two-resistor board, with LF line ends, with a hole in R1 and an M3
+/// mounting hole H1.
+fn board_with_holes() -> String {
+    let base = TWO_RESISTORS.replace("\r\n", "\n");
+    let with_hole = base.replacen(R1_LAST_PAD, &format!("{R1_LAST_PAD}{R1_HOLE}"), 1);
+    assert!(with_hole != base, "R1's last pad not found");
+    let with_mounting = with_hole.replacen("\t(gr_line", &format!("{MOUNTING_HOLE}\t(gr_line"), 1);
+    assert!(with_mounting != with_hole, "no gr_line to insert H1 before");
+    with_mounting
+}
+
+/// The body of one image in a DSN.
+fn image_body<'a>(dsn: &'a str, image: &str) -> &'a str {
+    let start = dsn.find(&format!("(image {image}")).unwrap();
+    let body = &dsn[start..];
+    let end = body.find("\n    (image ").unwrap_or(body.len());
+    &body[..end]
+}
+
+/// A non-plated hole is a keep-out circle in its image on every signal
+/// layer, at its pin-frame position with the drill as diameter, as KiCad's
+/// own export writes it; the manifest lists it, and the pins are unchanged.
+/// A footprint of holes alone, a mounting hole, exports with no pin.
+#[test]
+fn non_plated_holes_become_image_keepouts_and_manifest_entries() {
+    let source = board_with_holes();
+    let export = export_dsn(Path::new("board.kicad_pcb"), &source, &rules()).unwrap();
+    assert_eq!(export.pad_count, 4);
+    let r1 = image_body(&export.dsn, "copperpour_image_R1");
+    assert_eq!(r1.matches("(pin ").count(), 2, "{r1}");
+    assert!(r1.contains("(circle signal 1700 0 -1200)"), "{r1}");
+    let h1 = image_body(&export.dsn, "copperpour_image_H1");
+    assert_eq!(h1.matches("(pin ").count(), 0, "{h1}");
+    assert!(h1.contains("(circle signal 3200 0 0)"), "{h1}");
+
+    let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
+    assert_eq!(manifest["schema_version"], MANIFEST_SCHEMA_VERSION);
+    let component = |reference: &str| {
+        manifest["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["reference"] == reference)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        component("R1")["holes"],
+        serde_json::json!([{
+            "pad_number": "",
+            "pad_uuid": "5a0c1e2d-3b4f-4a6b-8c7d-9e0f1a2b3c4d",
+            "x_nm": 0,
+            "y_nm": -1_200_000,
+            "drill_um": 1700,
+        }])
+    );
+    assert_eq!(component("H1")["pads"], serde_json::json!([]));
+    assert_eq!(component("H1")["holes"][0]["drill_um"], 3200);
+    // A footprint without holes writes no list.
+    assert!(component("R2").get("holes").is_none());
+
+    // The DSN still parses, and the live board names the same holes.
+    let mut tokenizer = ListTokenizer::new(BufReader::new(Cursor::new(export.dsn.as_bytes())));
+    dsn::DsnFile::read_dsn(&mut tokenizer).unwrap();
+    let live = board_pin_identities(&source).unwrap();
+    let r1 = &live["11111111-1111-4111-8111-111111111111"];
+    assert_eq!(r1.holes.len(), 1);
+    assert_eq!(r1.holes[0].y_nm, -1_200_000);
+}
+
+/// An SMD pad on the other side from its footprint, such as a connector's
+/// anchor pad under the board, is carried on B.Cu in the front image, so
+/// placing the footprint flips it onto the right layer; a pad on both outer
+/// layers is still refused.
+#[test]
+fn an_smd_pad_on_the_far_side_is_carried_on_the_image_back_layer() {
+    let base = TWO_RESISTORS.replace("\r\n", "\n");
+    let anchor = "\n\t\t(pad \"3\" smd rect\n\t\t\t(at 0 0.8)\n\t\t\t(size 0.6 0.5)\n\t\t\t(layers \"B.Cu\")\n\t\t\t(net \"GND\")\n\t\t\t(uuid \"6b1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f\")\n\t\t)";
+    let source = base.replacen(R1_LAST_PAD, &format!("{R1_LAST_PAD}{anchor}"), 1);
+    assert!(source != base, "R1's last pad not found");
+    let export = export_dsn(Path::new("board.kicad_pcb"), &source, &rules()).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
+    let padstack_name = manifest["components"][0]["pads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pin| pin["pad_number"] == "3")
+        .unwrap()["padstack_name"]
+        .clone();
+    let padstack = manifest["padstacks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|padstack| padstack["name"] == padstack_name)
+        .unwrap();
+    assert_eq!(
+        padstack["layers"],
+        serde_json::json!(["B.Cu"]),
+        "{padstack}"
+    );
+
+    let both = source.replacen("(layers \"B.Cu\")", "(layers \"F.Cu\" \"B.Cu\")", 1);
+    assert!(both != source, "anchor layers not found");
+    let error = export_dsn(Path::new("board.kicad_pcb"), &both, &rules())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unsupported SMD pad R1-3: copper layers are [F.Cu, B.Cu]"),
+        "{error}"
+    );
+}
+
+/// A hole the router cannot treat as a round keep-out is refused: an oval
+/// drill, a drill offset, or copper around a non-plated hole.
+#[test]
+fn a_hole_that_is_not_a_plain_round_keepout_is_refused() {
+    let hole_pad = "(drill 1.7)";
+    for (replacement, expected) in [
+        ("(drill oval 1.7 2.5)", "has an oval drill"),
+        (
+            "(drill 1.7\n\t\t\t\t(offset 0.2 0)\n\t\t\t)",
+            "has a drill offset",
+        ),
+    ] {
+        let source = board_with_holes().replacen(hole_pad, replacement, 1);
+        assert!(source != board_with_holes(), "no drill to replace");
+        let error = export_dsn(Path::new("board.kicad_pcb"), &source, &rules())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{replacement}: {error}");
+    }
+    let ringed = board_with_holes().replacen("(size 1.7 1.7)", "(size 2.2 2.2)", 1);
+    assert!(ringed != board_with_holes(), "no hole size to replace");
+    let error = export_dsn(Path::new("board.kicad_pcb"), &ringed, &rules())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("has copper around its hole"), "{error}");
+    // The same size on no copper layer is only a mask opening: accepted.
+    let unringed = ringed.replacen(
+        "(layers \"*.Cu\" \"*.Mask\")\n\t\t\t(uuid \"5a0c",
+        "(layers \"*.Mask\")\n\t\t\t(uuid \"5a0c",
+        1,
+    );
+    assert!(unringed != ringed, "no hole layers to replace");
+    export_dsn(Path::new("board.kicad_pcb"), &unringed, &rules()).unwrap();
 }
 
 /// Two pads on no copper layer that share a UUID are refused at export,
