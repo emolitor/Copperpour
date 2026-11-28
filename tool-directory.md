@@ -566,8 +566,8 @@ the router or relying on the KiCad ActionPlugin workflow.
 ## Design Review
 
 ### `design_review` · 6 tools
-**Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health.
-**Source:** [`crates/copperpour-core/src/tools/design_review.rs`](crates/copperpour-core/src/tools/design_review.rs)
+**Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, keyboard switch-matrix routing.
+**Source:** [`crates/copperpour-core/src/tools/design_review.rs`](crates/copperpour-core/src/tools/design_review.rs); `report_key_matrix` in [`crates/copperpour-core/src/tools/key_matrix.rs`](crates/copperpour-core/src/tools/key_matrix.rs)
 
 | Tool | Description |
 |------|-------------|
@@ -577,6 +577,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `audit_manufacturing` | DFM checks for the configured fab house: component spacing, silkscreen overlap, via-in-pad, acid traps, board-outline issues. |
 | `run_design_review` | Run all available audit checks across every reachable schematic sheet and produce a consolidated report with status, coverage, and diagnostics. Net findings use the same primary names as the individual audits. Returns `INCOMPLETE` rather than approval when coverage is partial or failed. |
 | `check_bom_health` | Analyze the BOM for supply-chain risks: parts with no MPN, lifecycle warnings, low stock, unavailable from preferred distributors. Defaults to one file; `schematic_scope: hierarchy` covers every reachable sheet instance. |
+| `report_key_matrix` | Measure a keyboard switch matrix as routed in the saved board. Switches and diodes are found by reference prefix (`switch_prefixes`, `diode_prefixes`) or library id (`switch_footprints`, `diode_footprints`); nets are classified by the footprints they touch, not their names, into switch-side backbones, diode-side backbones and per-key links, with dual-diode packages and alternate switch footprints counted per key. Per backbone: copper per layer, switches and key positions served, copper per switch, detour ratio, vias. For neighbouring keys (`key_pitch_mm`, default 19.05) it follows the copper between their terminals and reports each class's local-link length per layer with recovered and attempted counts. Also matrix vias per key bucketed by distance to the nearest stem, the closest matrix copper to plated and unplated switch holes, and the routing convention these numbers support. Copper zones are not followed. |
 
 ---
 
