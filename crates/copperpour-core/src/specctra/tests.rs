@@ -2608,9 +2608,10 @@ fn image_body<'a>(dsn: &'a str, image: &str) -> &'a str {
 }
 
 /// A non-plated hole is a keep-out circle in its image on every signal
-/// layer, at its pin-frame position with the drill as diameter, as KiCad's
-/// own export writes it; the manifest lists it, and the pins are unchanged.
-/// A footprint of holes alone, a mounting hole, exports with no pin.
+/// layer, at its pin-frame position; with no project file the diameter is
+/// the drill plus twice KiCad's default 0.25 mm hole clearance. The manifest
+/// lists the drill, and the pins are unchanged. A footprint of holes alone,
+/// a mounting hole, exports with no pin.
 #[test]
 fn non_plated_holes_become_image_keepouts_and_manifest_entries() {
     let source = board_with_holes();
@@ -2618,10 +2619,10 @@ fn non_plated_holes_become_image_keepouts_and_manifest_entries() {
     assert_eq!(export.pad_count, 4);
     let r1 = image_body(&export.dsn, "copperpour_image_R1");
     assert_eq!(r1.matches("(pin ").count(), 2, "{r1}");
-    assert!(r1.contains("(circle signal 1700 0 -1200)"), "{r1}");
+    assert!(r1.contains("(circle signal 2200 0 -1200)"), "{r1}");
     let h1 = image_body(&export.dsn, "copperpour_image_H1");
     assert_eq!(h1.matches("(pin ").count(), 0, "{h1}");
-    assert!(h1.contains("(circle signal 3200 0 0)"), "{h1}");
+    assert!(h1.contains("(circle signal 3700 0 0)"), "{h1}");
 
     let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
     assert_eq!(manifest["schema_version"], MANIFEST_SCHEMA_VERSION);
@@ -2701,7 +2702,7 @@ fn an_smd_pad_on_the_far_side_is_carried_on_the_image_back_layer() {
 }
 
 /// A hole the router cannot treat as a round keep-out is refused: an oval
-/// drill, a drill offset, or copper around a non-plated hole.
+/// drill, a drill offset, a shape offset, or copper around a non-plated hole.
 #[test]
 fn a_hole_that_is_not_a_plain_round_keepout_is_refused() {
     let hole_pad = "(drill 1.7)";
@@ -2710,6 +2711,10 @@ fn a_hole_that_is_not_a_plain_round_keepout_is_refused() {
         (
             "(drill 1.7\n\t\t\t\t(offset 0.2 0)\n\t\t\t)",
             "has a drill offset",
+        ),
+        (
+            "(drill 1.7)\n\t\t\t(offset 0.2 0)",
+            "has a non-zero shape offset",
         ),
     ] {
         let source = board_with_holes().replacen(hole_pad, replacement, 1);
@@ -2733,6 +2738,173 @@ fn a_hole_that_is_not_a_plain_round_keepout_is_refused() {
     );
     assert!(unringed != ringed, "no hole layers to replace");
     export_dsn(Path::new("board.kicad_pcb"), &unringed, &rules()).unwrap();
+}
+
+const HOLES_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/specctra_holes.kicad_pcb"
+);
+const HOLES: &str = include_str!("../../tests/fixtures/specctra_holes.kicad_pcb");
+const HOLES_NATIVE: &str = include_str!("../../tests/fixtures/specctra_holes.native-kicad-10.dsn");
+
+/// Each component's keep-out circles in a DSN as (diameter, x, y) in
+/// micrometres, sorted. KiCad's native DSN writes one circle per copper
+/// layer (only `F.Cu` is read) in an image named after the footprint, which
+/// `placement` maps to references; the Rust DSN writes one `signal` circle
+/// in `copperpour_image_<reference>`.
+fn keepout_circles(dsn: &str) -> BTreeMap<String, Vec<(f64, f64, f64)>> {
+    // Whitespace collapsed, so a form split over lines reads as one.
+    let text = dsn.split_whitespace().collect::<Vec<_>>().join(" ");
+    let word_after = |at: usize, prefix: &str| -> String {
+        text[at + prefix.len()..]
+            .split([' ', ')'])
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let mut image_refs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut component = String::new();
+    let mut circles: BTreeMap<String, Vec<(f64, f64, f64)>> = BTreeMap::new();
+    let mut image = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        let rest = &text[at..];
+        if rest.starts_with("(component ") {
+            component = word_after(at, "(component ");
+        } else if rest.starts_with("(place ") {
+            image_refs
+                .entry(component.clone())
+                .or_default()
+                .push(word_after(at, "(place "));
+        } else if rest.starts_with("(image ") {
+            image = word_after(at, "(image ");
+        } else if let Some(circle) = rest.strip_prefix("(keepout \"\" (circle ") {
+            let body = &circle[..circle.find(')').unwrap()];
+            let mut fields = body.split_whitespace();
+            let layer = fields.next().unwrap();
+            if layer == "signal" || layer == "F.Cu" {
+                let numbers: Vec<f64> = fields.map(|field| field.parse().unwrap()).collect();
+                let entry = (
+                    numbers[0],
+                    numbers.get(1).copied().unwrap_or(0.0),
+                    numbers.get(2).copied().unwrap_or(0.0),
+                );
+                let references = match image.strip_prefix("copperpour_image_") {
+                    Some(reference) => vec![reference.to_string()],
+                    None => image_refs.get(&image).cloned().unwrap_or_default(),
+                };
+                for reference in references {
+                    circles.entry(reference).or_default().push(entry);
+                }
+            }
+        }
+        at += rest.chars().next().unwrap().len_utf8();
+    }
+    for list in circles.values_mut() {
+        list.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    circles
+}
+
+/// The KiCad-saved hole board (a stock MX switch turned 90 degrees on the
+/// front, one turned 30 degrees on the back, a back-side M3 mounting hole;
+/// project hole clearance 0.3 mm, hole-to-hole 0.4 mm) exports the same
+/// keep-out circles as KiCad 10.0.8's own exporter: same positions, and the
+/// drill grown by twice the hole clearance, not the hole-to-hole minimum.
+#[test]
+fn hole_keepouts_match_kicads_own_export_of_a_kicad_saved_board() {
+    let native = keepout_circles(HOLES_NATIVE);
+    let switch = vec![
+        (2300.0, -7620.0, -5080.0),
+        (2300.0, 2540.0, -5080.0),
+        (4600.0, -2540.0, -5080.0),
+    ];
+    assert_eq!(native["SW1"], switch, "oracle: {native:?}");
+    assert_eq!(native["SW2"], switch, "oracle: {native:?}");
+    assert_eq!(native["H1"], vec![(3800.0, 0.0, 0.0)], "oracle: {native:?}");
+    assert!(!native.contains_key("R1"));
+
+    let export = export_dsn(Path::new(HOLES_FIXTURE), HOLES, &rules()).unwrap();
+    assert_eq!(keepout_circles(&export.dsn), native);
+
+    // The manifest records the drill at the same image positions, in nm.
+    let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
+    let holes = |reference: &str| {
+        let component = manifest["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|component| component["reference"] == reference)
+            .unwrap();
+        let mut holes: Vec<(i64, i64, i64)> = component["holes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hole| {
+                (
+                    hole["drill_um"].as_i64().unwrap(),
+                    hole["x_nm"].as_i64().unwrap(),
+                    hole["y_nm"].as_i64().unwrap(),
+                )
+            })
+            .collect();
+        holes.sort();
+        holes
+    };
+    let switch_holes = vec![
+        (1700, -7_620_000, -5_080_000),
+        (1700, 2_540_000, -5_080_000),
+        (4000, -2_540_000, -5_080_000),
+    ];
+    assert_eq!(holes("SW1"), switch_holes);
+    assert_eq!(holes("SW2"), switch_holes);
+    assert_eq!(holes("H1"), vec![(3200, 0, 0)]);
+}
+
+/// A project hole clearance that is not a non-negative number refuses the
+/// export of a board with holes; a project without the key uses KiCad's
+/// 0.25 mm default. A board without holes never reads it.
+#[test]
+fn the_project_hole_clearance_is_read_and_checked() {
+    let temp = tempfile::tempdir().unwrap();
+    let board_path = temp.path().join("board.kicad_pcb");
+    for (project, expected) in [
+        ("{", "parse project"),
+        (
+            r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":"bad"}}}}"#,
+            "min_hole_clearance is not a number",
+        ),
+        (
+            r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":-0.1}}}}"#,
+            "min_hole_clearance must be a non-negative finite number",
+        ),
+    ] {
+        std::fs::write(board_path.with_extension("kicad_pro"), project).unwrap();
+        let error = export_dsn(&board_path, &board_with_holes(), &rules())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{project}: {error}");
+        // No hole, no read: the two-resistor board still exports.
+        export_dsn(&board_path, TWO_RESISTORS, &rules()).unwrap();
+    }
+    std::fs::write(
+        board_path.with_extension("kicad_pro"),
+        r#"{"board":{"design_settings":{"rules":{"min_hole_clearance":0.5}}}}"#,
+    )
+    .unwrap();
+    let export = export_dsn(&board_path, &board_with_holes(), &rules()).unwrap();
+    assert!(
+        export.dsn.contains("(circle signal 4200 0 0)"),
+        "{}",
+        export.dsn
+    );
+    std::fs::write(board_path.with_extension("kicad_pro"), r#"{"board":{}}"#).unwrap();
+    let export = export_dsn(&board_path, &board_with_holes(), &rules()).unwrap();
+    assert!(
+        export.dsn.contains("(circle signal 3700 0 0)"),
+        "{}",
+        export.dsn
+    );
 }
 
 /// Two pads on no copper layer that share a UUID are refused at export,

@@ -232,8 +232,8 @@ file is consumed and deleted.
 Shared import-safety checks run first in every mode: the supported copper stack,
 representable SMD and all-copper through-hole pads, routing rules, locked-routing
 inventory and zone representation. Non-plated holes are written as keep-out circles
-in their footprint's image, as KiCad's exporter writes them, and recorded in the
-manifest. They retain main’s multilayer, both-side and
+in their footprint's image, grown by twice the board's minimum hole clearance as
+KiCad's exporter grows them, and recorded in the manifest with their drill. They retain main’s multilayer, both-side and
 copper-plane support. Rule areas, custom `.kicad_dru` files, nonuniform per-layer
 pad geometry and other unsupported manifest features remain refused. A native
 exporter cannot bypass those checks. With `nets_to_route` or `nets_not_to_route`, the Rust writer puts the other nets in `copperpour_unrouted_*` classes with their pins, planes and locked copper intact; `route_specctra_dsn` passes those classes to Freerouting's `autorouter.ignore_net_classes`, and the import refuses a session that routes one of those nets. Custom rules are refused because neither

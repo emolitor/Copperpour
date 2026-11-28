@@ -52,6 +52,7 @@ pub(super) fn build_pcb(
     zones: &[CopperZoneModel],
     rule_areas: &[RuleAreaModel],
     unrouted_nets: &BTreeSet<String>,
+    hole_clearance_um: i64,
 ) -> Result<dsn::Pcb> {
     let default_rule = class_nets
         .keys()
@@ -113,8 +114,10 @@ pub(super) fn build_pcb(
                     y: pad.y_um,
                 })
                 .collect(),
-            // `(keepout "" (circle signal <drill> <x> <y>))` on every signal
-            // layer, as KiCad's own Specctra export writes a non-plated hole.
+            // `(keepout "" (circle signal <diameter> <x> <y>))` on every
+            // signal layer. KiCad's own Specctra export writes the drill
+            // grown by twice the board's minimum hole clearance, one circle
+            // per copper layer; `signal` names the same layers.
             keepouts: dsn::Keepouts(
                 footprint
                     .holes
@@ -125,7 +128,7 @@ pub(super) fn build_pcb(
                         sequence_number: None,
                         shape: dsn::Shape::Circle(dsn::Circle {
                             layer: "signal".to_string(),
-                            diameter: hole.drill_um as f64,
+                            diameter: (hole.drill_um + 2 * hole_clearance_um) as f64,
                             offset: Some(dsn::Point {
                                 x: hole.x_um,
                                 y: hole.y_um,

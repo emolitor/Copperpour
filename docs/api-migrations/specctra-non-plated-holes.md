@@ -5,9 +5,13 @@
 a stabilizer's holes, or a stock mounting hole. These used to fail with
 `footprint contains an unnumbered pad` or `pad <ref>-<number> has type
 'np_thru_hole'`. Each hole is written in its footprint's image as
-`(keepout "" (circle signal <drill> <x> <y>))`: a keep-out on every signal
-layer, with the drill as its diameter, as KiCad's own exporter writes it. The
-router keeps its tracks and vias clear of it. A footprint made only of holes,
+`(keepout "" (circle signal <diameter> <x> <y>))`: a keep-out on every signal
+layer. As in KiCad's own exporter, the diameter is the drill plus twice the
+board's minimum hole clearance (`min_hole_clearance` in the project file,
+KiCad's 0.25 mm default when the file or key is absent). The router keeps its
+own clearance from the circle, so its routes keep the hole clearance KiCad's DRC
+checks. A `min_hole_clearance` that is not a non-negative number refuses the
+export. A footprint made only of holes,
 such as `MountingHole_3.2mm_M3`, now exports as an image with no pins instead
 of failing with `footprint '<reference>' has no pads`.
 

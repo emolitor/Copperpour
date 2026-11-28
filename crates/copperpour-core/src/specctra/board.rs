@@ -751,10 +751,11 @@ pub(super) fn footprints(
     Ok(output)
 }
 
-/// One non-plated hole of a footprint, in its image's frame, as KiCad's
-/// Specctra export places the keep-out: pin coordinates, and the drill as
-/// the circle's diameter. Refused when the router would need more than a
-/// round hole: an oval drill, a shape offset, or copper around the hole.
+/// One non-plated hole of a footprint, in its image's frame, where KiCad's
+/// Specctra export places the keep-out: pin coordinates. The keep-out's
+/// diameter (the drill plus twice the board's hole clearance) is the
+/// writer's. Refused when the router would need more than a round hole: an
+/// oval drill, a drill or shape offset, or copper around the hole.
 fn hole_model(pad: &SexpNode, reference: &str, side: Side) -> Result<HoleModel> {
     let number = pad
         .get(1)

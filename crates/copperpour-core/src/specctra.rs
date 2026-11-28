@@ -38,6 +38,9 @@ use std::path::Path;
 const UM_PER_MM: f64 = 1_000.0;
 const DSN_RESOLUTION: f32 = 10.0;
 const DEFAULT_OUTLINE_ARC_ERROR_UM: f64 = 5.0;
+/// KiCad's default board minimum hole clearance, 0.25 mm, used when the
+/// project file or its `min_hole_clearance` is absent, as KiCad does.
+const DEFAULT_HOLE_CLEARANCE_UM: i64 = 250;
 const MAX_OUTLINE_ARC_SEGMENTS: usize = 1_000_000;
 const I64_UPPER_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
 
@@ -135,7 +138,8 @@ struct FootprintModel {
     non_copper_pads: Vec<NonCopperPadModel>,
     /// Non-plated holes, such as a key switch's locating pegs or a mounting
     /// hole. KiCad's Specctra export writes each one as a keep-out circle in
-    /// the image, and so does this one; the manifest lists them.
+    /// the image, the drill grown by twice the board's hole clearance, and
+    /// so does this one; the manifest lists them with their drill.
     holes: Vec<HoleModel>,
 }
 
@@ -396,6 +400,8 @@ struct ManifestHole {
     /// Image position in nanometres, Specctra Y-up, as the DSN places it.
     x_nm: i64,
     y_nm: i64,
+    /// The drill, not the keep-out's diameter: what the live board is
+    /// compared by.
     drill_um: i64,
 }
 
@@ -648,6 +654,11 @@ impl RoutingSnapshot {
             &self.tree,
             outline_arc_error_um(&self.board_path, &self.tree)?,
         )?;
+        let hole_clearance_um = if self.footprints.iter().any(|f| !f.holes.is_empty()) {
+            hole_clearance_um(&self.board_path)?
+        } else {
+            0
+        };
         let pcb = build_pcb(
             &self.board_path,
             &self.copper_layers,
@@ -663,6 +674,7 @@ impl RoutingSnapshot {
             &self.zones,
             &self.rule_areas,
             &self.unrouted_nets,
+            hole_clearance_um,
         )?;
         self.bundle(serialize_and_validate(pcb)?, RUST_OUTLINE)
     }
@@ -711,6 +723,42 @@ impl RoutingSnapshot {
 }
 
 const RUST_OUTLINE: &str = "one closed loop of Edge.Cuts lines and circular arcs, with arcs flattened within board max_error";
+
+/// The board's minimum hole clearance in micrometres, from the project's
+/// `board.design_settings.rules.min_hole_clearance` (KiCad's Board Setup >
+/// Constraints > Copper hole clearance). KiCad's own Specctra export grows
+/// every non-plated hole's keep-out by twice this, so a route kept the
+/// router's clearance from the circle keeps the hole clearance DRC checks.
+/// A missing project file or key is KiCad's default, 0.25 mm; a value that
+/// is present but not a non-negative number refuses the export.
+fn hole_clearance_um(board_path: &Path) -> Result<i64> {
+    let project_path = board_path.with_extension("kicad_pro");
+    let bytes = match std::fs::read(&project_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DEFAULT_HOLE_CLEARANCE_UM);
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("read project {}", project_path.display()));
+        }
+    };
+    let project: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse project {}", project_path.display()))?;
+    let Some(value) = project.pointer("/board/design_settings/rules/min_hole_clearance") else {
+        return Ok(DEFAULT_HOLE_CLEARANCE_UM);
+    };
+    let label = format!(
+        "project {} board.design_settings.rules.min_hole_clearance",
+        project_path.display()
+    );
+    let clearance_mm = value
+        .as_f64()
+        .with_context(|| format!("{label} is not a number"))?;
+    if !clearance_mm.is_finite() || clearance_mm < 0.0 {
+        bail!("{label} must be a non-negative finite number");
+    }
+    non_negative_um(Some(clearance_mm), &label)
+}
 
 /// The DSN name of the `index`th net class, shared with the manifest.
 fn class_name(index: usize) -> String {

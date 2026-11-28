@@ -1513,30 +1513,75 @@ mod tests {
             .unwrap()
     }
 
-    /// The two-resistor board with a 1.7 mm non-plated hole in R1, its
-    /// export's manifest, and the board written where the manifest names it.
+    /// The KiCad-saved hole board: the two resistors plus a stock MX switch
+    /// on the front (SW1, 90 degrees), one on the back (SW2, 30 degrees) and
+    /// a back-side M3 mounting hole (H1, no pad). Board and project are
+    /// written where the manifest names them; returns the export's manifest.
     fn holes_fixture() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
-        let base = include_str!("../tests/fixtures/specctra_two_resistors.kicad_pcb")
-            .replace("\r\n", "\n");
-        let last_pad = "(uuid \"80cbeaee-444b-4a13-95c2-2c277db1ac17\")\n\t\t)";
-        let hole = "\n\t\t(pad \"\" np_thru_hole circle\n\t\t\t(at 0 1.2)\n\t\t\t(size 1.7 1.7)\n\t\t\t(drill 1.7)\n\t\t\t(layers \"*.Cu\" \"*.Mask\")\n\t\t\t(uuid \"5a0c1e2d-3b4f-4a6b-8c7d-9e0f1a2b3c4d\")\n\t\t)";
-        let source = base.replacen(last_pad, &format!("{last_pad}{hole}"), 1);
-        assert!(source != base, "R1's last pad not found");
+        let source = include_str!("../tests/fixtures/specctra_holes.kicad_pcb").to_string();
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("board.kicad_pcb");
         std::fs::write(&board, &source).unwrap();
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            include_str!("../tests/fixtures/specctra_holes.kicad_pro"),
+        )
+        .unwrap();
         let export = export_dsn(&board, &source, &rules()).unwrap();
         (dir, board, source, export.manifest)
     }
 
-    /// A session for a board with a non-plated hole plans as before: the
-    /// hole is a keep-out, not a pin.
+    /// `sample_ses` with the hole board's components placed as exported.
+    fn holes_ses() -> String {
+        let r2 = "    (component copperpour_image_R2 (place R2 1100000 -500000 front 0))\n";
+        let ses = sample_ses().replacen(
+            r2,
+            &format!(
+                "{r2}    (component copperpour_image_SW1 (place SW1 910000 -600000 front 90))\n    \
+                 (component copperpour_image_SW2 (place SW2 1190000 -600000 back 330))\n    \
+                 (component copperpour_image_H1 (place H1 1220000 -380000 back 0))\n"
+            ),
+            1,
+        );
+        assert!(ses != sample_ses(), "R2's placement not found");
+        ses
+    }
+
+    /// The manifest entry of one component, for editing.
+    fn component_mut<'a>(
+        manifest: &'a mut serde_json::Value,
+        reference: &str,
+    ) -> &'a mut serde_json::Value {
+        manifest["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|component| component["reference"] == reference)
+            .unwrap()
+    }
+
+    /// A session for a board with non-plated holes, including a footprint
+    /// of holes alone, plans as before: the holes are keep-outs, not pins.
     #[test]
     fn a_session_for_a_board_with_non_plated_holes_is_accepted() {
         let (_dir, board, source, manifest) = holes_fixture();
-        let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
-        assert_eq!(parsed["components"][0]["holes"][0]["drill_um"], 1700);
-        let plan = parse_import_plan(&board, &source, &manifest, sample_ses()).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            component_mut(&mut parsed, "H1")["pads"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            component_mut(&mut parsed, "H1")["holes"][0]["drill_um"],
+            3200
+        );
+        assert_eq!(
+            component_mut(&mut parsed, "SW2")["holes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let plan = parse_import_plan(&board, &source, &manifest, &holes_ses()).unwrap();
         assert_eq!(plan.tracks.len(), 2);
         assert_eq!(plan.vias.len(), 1);
     }
@@ -1557,17 +1602,18 @@ mod tests {
             "rules": ["silk"],
         });
         let text = manifest.to_string();
-        parse_import_plan(&board, &source, &text, sample_ses()).unwrap();
+        let ses = holes_ses();
+        parse_import_plan(&board, &source, &text, &ses).unwrap();
 
         std::fs::write(&rules_path, format!("{rules}\n")).unwrap();
-        let error = parse_import_plan(&board, &source, &text, sample_ses()).unwrap_err();
+        let error = parse_import_plan(&board, &source, &text, &ses).unwrap_err();
         assert!(
             format!("{error:#}")
                 .contains("changed since the export, which accepted only rules [silk]"),
             "{error:#}"
         );
         std::fs::remove_file(&rules_path).unwrap();
-        assert!(parse_import_plan(&board, &source, &text, sample_ses()).is_err());
+        assert!(parse_import_plan(&board, &source, &text, &ses).is_err());
     }
 
     /// A labelled edit of a manifest and the refusal it should cause.
@@ -1588,30 +1634,44 @@ mod tests {
             }
         };
         assert_eq!(check(&manifest), "ok");
-        let mismatch = "routing manifest non-plated holes of R1 do not match the live board";
-        let invalid = "manifest contains an invalid non-plated hole for R1";
-        let cases: [ManifestCase; 5] = [
+        let mismatch = "routing manifest non-plated holes of SW2 do not match the live board";
+        let invalid = "manifest contains an invalid non-plated hole for SW2";
+        let cases: [ManifestCase; 6] = [
             (
                 "drill",
-                |m| m["components"][0]["holes"][0]["drill_um"] = 1600.into(),
+                |m| component_mut(m, "SW2")["holes"][0]["drill_um"] = 1600.into(),
                 mismatch,
             ),
             (
                 "moved",
-                |m| m["components"][0]["holes"][0]["y_nm"] = (-1_300_000).into(),
+                |m| {
+                    let hole = &mut component_mut(m, "SW2")["holes"][0];
+                    let y = hole["y_nm"].as_i64().unwrap();
+                    hole["y_nm"] = (-y).into();
+                },
                 mismatch,
             ),
             (
                 "dropped",
-                |m| m["components"][0]["holes"] = serde_json::json!([]),
+                |m| component_mut(m, "SW2")["holes"] = serde_json::json!([]),
                 mismatch,
             ),
-            ("schema 5", |m| m["schema_version"] = 5.into(), invalid),
+            (
+                "hole-only footprint's hole dropped",
+                |m| component_mut(m, "H1")["holes"] = serde_json::json!([]),
+                "routing manifest non-plated holes of H1 do not match the live board",
+            ),
+            (
+                "schema 5",
+                |m| m["schema_version"] = 5.into(),
+                "invalid non-plated hole",
+            ),
             (
                 "pad uuid",
                 |m| {
-                    let uuid = m["components"][0]["pads"][0]["pad_uuid"].clone();
-                    m["components"][0]["holes"][0]["pad_uuid"] = uuid;
+                    let component = component_mut(m, "SW2");
+                    let uuid = component["pads"][0]["pad_uuid"].clone();
+                    component["holes"][0]["pad_uuid"] = uuid;
                 },
                 invalid,
             ),
