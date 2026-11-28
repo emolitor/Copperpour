@@ -6,6 +6,7 @@ pub mod easyeda;
 pub mod editor_navigation;
 #[cfg(feature = "jlcpcb")]
 pub mod integration;
+mod key_matrix;
 mod navigation_target;
 pub mod pcb_sync;
 pub mod project;
