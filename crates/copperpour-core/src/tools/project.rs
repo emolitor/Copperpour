@@ -73,16 +73,23 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "rename_project",
             "Rename a KiCAD project: renames the .kicad_pro/.kicad_sch/.kicad_pcb/.kicad_prl \
-             files and rewrites the internal references that carry the old name. Renaming the \
-             files alone is NOT enough — every symbol instance stores (project \"name\"), and \
-             a mismatch there makes KiCAD treat the design as unannotated, losing every \
-             reference designator. Equivalent to eeschema's File > Save As. Use dry_run first.",
+             files and the .kicad_dru custom-rules file (KiCad loads <project>.kicad_dru, so \
+             a stale name silently drops the rules), and rewrites the internal references \
+             that carry the old name. Renaming the files alone is NOT enough — every symbol \
+             instance stores (project \"name\"), and a mismatch there makes KiCAD treat the \
+             design as unannotated, losing every reference designator. Also rewrites the \
+             board footprints' (sheetfile \"OLD.kicad_sch\") references to the renamed root \
+             schematic, and a title block whose title is exactly the old project name (in the \
+             root and child sheets and the board) unless rewrite_title_blocks is false. Every \
+             rewrite is counted per file in dry_run and in the result. Equivalent to \
+             eeschema's File > Save As. Use dry_run first.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string", "description": "Path to the existing .kicad_pro file" },
                     "new_name": { "type": "string", "description": "New project name, without extension" },
                     "rename_directory": { "type": "boolean", "description": "Also rename the containing folder when it matches the old project name. Default false.", "default": false },
+                    "rewrite_title_blocks": { "type": "boolean", "description": "Rewrite a schematic or board title block whose title is exactly the old project name to the new name. Titles that merely contain the name are left alone. Default true.", "default": true },
                     "dry_run": { "type": "boolean", "description": "Report the planned changes without touching anything. Default false.", "default": false }
                 },
                 "required": ["project", "new_name"]
@@ -1668,6 +1675,59 @@ mod tests {
 /// Project files that carry the project name, in the order they are renamed.
 const PROJECT_EXTS: [&str; 4] = ["kicad_pro", "kicad_sch", "kicad_pcb", "kicad_prl"];
 
+/// Files named after the project that are renamed but never rewritten. KiCad
+/// loads `<project>.kicad_dru` as the board's custom rules, so a rename that
+/// leaves it behind silently stops applying them; its text is the user's
+/// rules, where a quoted project name may mean anything.
+const RENAMED_ONLY_EXTS: [&str; 1] = ["kicad_dru"];
+
+/// Rewrites of one file beyond its project references.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct NamedReferenceRewrites {
+    /// Board footprints' `(sheetfile "OLD.kicad_sch")`, and the KiCad 7
+    /// `(property "Sheetfile" "OLD.kicad_sch"` form, naming the renamed root.
+    sheetfile: usize,
+    /// `(title "OLD")` in a title block.
+    title: usize,
+}
+
+/// Point a board's footprints at the renamed root schematic. Only the exact
+/// root file name is matched: a child sheet keeps its name (and a sheetfile
+/// in a subdirectory names another file).
+fn rewrite_root_sheetfile_references(text: &str, old: &str, new: &str) -> (String, usize) {
+    let mut out = text.to_string();
+    let mut hits = 0;
+    for (from, to) in [
+        (
+            format!("(sheetfile \"{old}.kicad_sch\")"),
+            format!("(sheetfile \"{new}.kicad_sch\")"),
+        ),
+        (
+            format!("(property \"Sheetfile\" \"{old}.kicad_sch\""),
+            format!("(property \"Sheetfile\" \"{new}.kicad_sch\""),
+        ),
+    ] {
+        let count = out.matches(&from).count();
+        if count > 0 && from != to {
+            hits += count;
+            out = out.replace(&from, &to);
+        }
+    }
+    (out, hits)
+}
+
+/// Retitle a title block whose title is exactly the old project name. A title
+/// that only contains the name, or uses `${PROJECTNAME}`, is left alone.
+fn rewrite_project_titles(text: &str, old: &str, new: &str) -> (String, usize) {
+    let from = format!("(title \"{old}\")");
+    let to = format!("(title \"{new}\")");
+    let count = text.matches(&from).count();
+    if count == 0 || from == to {
+        return (text.to_string(), 0);
+    }
+    (text.replace(&from, &to), count)
+}
+
 /// Every other `.kicad_sch` in the project directory — the child sheets.
 ///
 /// A hierarchical design keeps each sheet in its own file, and **every one of
@@ -1711,6 +1771,9 @@ fn sibling_sheets(
 /// - `.kicad_sch` / `.kicad_pcb` hold user content, so only `(project "NAME"`
 ///   is touched — the key symbol instances hang their annotation off. Getting
 ///   this wrong is what makes KiCad treat the design as unannotated.
+///   The board's root `(sheetfile …)` and an exact-name `(title …)` are
+///   rewritten separately, by `rewrite_root_sheetfile_references` and
+///   `rewrite_project_titles`.
 /// - `.kicad_pro` / `.kicad_prl` are settings/metadata with no netlist in
 ///   them, so quoted whole-string matches and `NAME.kicad_*` filenames are
 ///   safe there.
@@ -1907,6 +1970,10 @@ async fn handle_rename_project(
         .get("rename_directory")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let rewrite_titles = match crate::tools::opt_bool_flag(args, "rewrite_title_blocks") {
+        Ok(value) => value.unwrap_or(true),
+        Err(result) => return Ok(result),
+    };
 
     if !pro_path.exists() {
         return Ok(CallToolResult::error_kind(
@@ -1945,7 +2012,7 @@ async fn handle_rename_project(
 
     let mut planned_files = Vec::new();
     let mut collisions = Vec::new();
-    for ext in PROJECT_EXTS {
+    for ext in PROJECT_EXTS.into_iter().chain(RENAMED_ONLY_EXTS) {
         let from = dir.join(format!("{old_name}.{ext}"));
         if !from.exists() {
             continue;
@@ -1969,7 +2036,16 @@ async fn handle_rename_project(
     // that key in every sheet file, and the children are never renamed, so
     // rewriting only the root would de-annotate them.
     let sources: Vec<PathBuf> = planned_files.iter().map(|(from, _)| from.clone()).collect();
-    let mut targets = planned_files.clone();
+    let renamed_only = |path: &Path| {
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| RENAMED_ONLY_EXTS.contains(&ext))
+    };
+    let mut targets: Vec<(PathBuf, PathBuf)> = planned_files
+        .iter()
+        .filter(|(from, _)| !renamed_only(from))
+        .cloned()
+        .collect();
     targets.extend(
         sibling_sheets(&dir, &sources)
             .into_iter()
@@ -2002,11 +2078,30 @@ async fn handle_rename_project(
         } else {
             copperpour_sexp::read_consistent(source)?
         };
-        let (updated, hits) = rewrite_project_references(&text, &old_name, &new_name, sexp);
+        let (updated, project_hits) = rewrite_project_references(&text, &old_name, &new_name, sexp);
+        let mut named = NamedReferenceRewrites::default();
+        let updated = if source.extension().and_then(|s| s.to_str()) == Some("kicad_pcb") {
+            let (updated, hits) = rewrite_root_sheetfile_references(&updated, &old_name, &new_name);
+            named.sheetfile = hits;
+            updated
+        } else {
+            updated
+        };
+        let updated = if sexp && rewrite_titles {
+            let (updated, hits) = rewrite_project_titles(&updated, &old_name, &new_name);
+            named.title = hits;
+            updated
+        } else {
+            updated
+        };
+        let hits = project_hits + named.sheetfile + named.title;
         if dry_run || hits > 0 {
             rewritten.push(json!({
                 "file": target.file_name().and_then(|s| s.to_str()).unwrap_or_default(),
                 "references_updated": hits,
+                "project_references": project_hits,
+                "sheetfile_references": named.sheetfile,
+                "title_blocks": named.title,
             }));
         }
         if !dry_run && hits > 0 {
@@ -2067,10 +2162,20 @@ async fn handle_rename_project(
         }
     }
 
+    let custom_rules = planned_files
+        .iter()
+        .find(|(from, _)| renamed_only(from))
+        .map_or(serde_json::Value::Null, |(from, to)| {
+            json!({
+                "from": from.file_name().and_then(|s| s.to_str()),
+                "to": to.file_name().and_then(|s| s.to_str()),
+            })
+        });
     Ok(CallToolResult::json(&json!({
         "dry_run": dry_run,
         "old_name": old_name,
         "new_name": new_name,
+        "custom_rules": custom_rules,
         "files": planned_files.iter()
             .map(|(f, t)| json!({
                 "from": f.file_name().and_then(|s| s.to_str()),
@@ -2600,5 +2705,194 @@ mod rename_revision_tests {
             "{error}"
         );
         assert_eq!(read(&dir.path().join("mixer.kicad_sch")), ROOT);
+    }
+}
+
+/// A rename must follow every place KiCad keys on the project's name, not
+/// only `(project …)`: the board's footprints name the root schematic in
+/// `(sheetfile …)`, KiCad loads `<project>.kicad_dru` by name, and a title
+/// block titled with the project name would keep the old one.
+#[cfg(test)]
+mod rename_named_reference_tests {
+    use super::rename_hierarchy_tests::body;
+    use super::*;
+    use crate::router::ToolRouter;
+    use crate::tools::ServerConfig;
+    use std::sync::Arc;
+
+    const SPLIT_PRO: &str =
+        include_str!("../../tests/fixtures/sheet_split_kicad10/split/split.kicad_pro");
+    const SPLIT_SCH: &str =
+        include_str!("../../tests/fixtures/sheet_split_kicad10/split/split.kicad_sch");
+    const SPLIT_PCB: &str =
+        include_str!("../../tests/fixtures/sheet_split_kicad10/split_populated.kicad_pcb");
+    /// Custom rules as a user writes them; a rule named like the project must
+    /// survive the rename byte for byte.
+    const SPLIT_DRU: &str =
+        "(version 1)\n(rule \"split\"\n\t(condition \"A.NetName == 'GND'\")\n\t(constraint clearance (min 0.3mm)))\n";
+    const ECC_SCH: &str = include_str!("../../tests/fixtures/ecc83_multiunit.kicad_sch");
+    const TEST_PCB: &str = include_str!("../../tests/fixtures/test.kicad_pcb");
+
+    fn ctx() -> ToolContext {
+        ToolContext::new(ServerConfig::default(), Arc::new(ToolRouter::new()))
+    }
+
+    /// KiCad 10's split project with its synced board beside it, as
+    /// `sheet_split_kicad10/README.md` describes, plus custom rules.
+    fn split_project(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("split.kicad_sch"), SPLIT_SCH).unwrap();
+        std::fs::write(dir.join("split.kicad_pcb"), SPLIT_PCB).unwrap();
+        std::fs::write(dir.join("split.kicad_dru"), SPLIT_DRU).unwrap();
+        let pro = dir.join("split.kicad_pro");
+        std::fs::write(&pro, SPLIT_PRO).unwrap();
+        pro
+    }
+
+    async fn rename(args: serde_json::Value) -> CallToolResult {
+        handle_rename_project(&args, &ctx()).await.unwrap()
+    }
+
+    fn rewrites_of<'a>(result: &'a serde_json::Value, file: &str) -> &'a serde_json::Value {
+        result["content_rewrites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["file"] == file)
+            .unwrap_or_else(|| panic!("{file} missing from {result}"))
+    }
+
+    #[tokio::test]
+    async fn board_sheetfiles_and_custom_rules_follow_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = split_project(dir.path());
+        assert_eq!(
+            SPLIT_PCB.matches("(sheetfile \"split.kicad_sch\")").count(),
+            11
+        );
+
+        let result = rename(json!({ "project": pro, "new_name": "bench" })).await;
+        assert!(!result.is_error, "{:?}", body(&result));
+        let answer = body(&result);
+
+        let board = std::fs::read_to_string(dir.path().join("bench.kicad_pcb")).unwrap();
+        assert_eq!(board.matches("(sheetfile \"bench.kicad_sch\")").count(), 11);
+        assert!(
+            !board.contains("split.kicad_sch"),
+            "a stale sheetfile survived"
+        );
+        assert_eq!(
+            board.replace(
+                "(sheetfile \"bench.kicad_sch\")",
+                "(sheetfile \"split.kicad_sch\")"
+            ),
+            SPLIT_PCB,
+            "only sheetfile references may change on the board"
+        );
+        let board_rewrites = rewrites_of(&answer, "bench.kicad_pcb");
+        assert_eq!(board_rewrites["sheetfile_references"], 11);
+        assert_eq!(board_rewrites["references_updated"], 11);
+
+        assert!(!dir.path().join("split.kicad_dru").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("bench.kicad_dru")).unwrap(),
+            SPLIT_DRU,
+            "the rules are moved, never rewritten"
+        );
+        assert_eq!(
+            answer["custom_rules"],
+            json!({ "from": "split.kicad_dru", "to": "bench.kicad_dru" })
+        );
+        assert!(answer["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["to"] == "bench.kicad_dru"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_sheetfiles_and_rules_without_moving_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = split_project(dir.path());
+        let result = rename(json!({ "project": pro, "new_name": "bench", "dry_run": true })).await;
+        let answer = body(&result);
+        assert_eq!(
+            rewrites_of(&answer, "bench.kicad_pcb")["sheetfile_references"],
+            11
+        );
+        assert_eq!(answer["custom_rules"]["to"], "bench.kicad_dru");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("split.kicad_pcb")).unwrap(),
+            SPLIT_PCB
+        );
+        assert!(dir.path().join("split.kicad_dru").exists());
+        assert!(!dir.path().join("bench.kicad_dru").exists());
+    }
+
+    #[tokio::test]
+    async fn an_existing_rules_file_under_the_new_name_refuses_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = split_project(dir.path());
+        std::fs::write(dir.path().join("bench.kicad_dru"), "(version 1)\n").unwrap();
+        let result = rename(json!({ "project": pro, "new_name": "bench" })).await;
+        assert!(result.is_error);
+        assert!(pro.exists(), "nothing was renamed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("split.kicad_pcb")).unwrap(),
+            SPLIT_PCB
+        );
+    }
+
+    /// KiCad's ecc83 sheet is titled "ECC Push-Pull"; named so, it is the
+    /// project's title. The board beside it is titled otherwise.
+    fn titled_project(dir: &Path) -> PathBuf {
+        std::fs::write(dir.join("ECC Push-Pull.kicad_sch"), ECC_SCH).unwrap();
+        std::fs::write(dir.join("ECC Push-Pull.kicad_pcb"), TEST_PCB).unwrap();
+        let pro = dir.join("ECC Push-Pull.kicad_pro");
+        std::fs::write(&pro, blank_kicad_pro("ECC Push-Pull")).unwrap();
+        pro
+    }
+
+    #[tokio::test]
+    async fn a_title_equal_to_the_old_name_follows_and_other_titles_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = titled_project(dir.path());
+        let result = rename(json!({ "project": pro, "new_name": "Amp" })).await;
+        assert!(!result.is_error, "{:?}", body(&result));
+        let answer = body(&result);
+
+        let sheet = std::fs::read_to_string(dir.path().join("Amp.kicad_sch")).unwrap();
+        assert!(sheet.contains("(title \"Amp\")"), "the root title follows");
+        assert_eq!(
+            sheet.replace("(title \"Amp\")", "(title \"ECC Push-Pull\")"),
+            ECC_SCH,
+            "only the title changes on the sheet"
+        );
+        assert_eq!(rewrites_of(&answer, "Amp.kicad_sch")["title_blocks"], 1);
+        let board = std::fs::read_to_string(dir.path().join("Amp.kicad_pcb")).unwrap();
+        assert_eq!(
+            board, TEST_PCB,
+            "a title that is not the project name stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn titles_stay_when_the_caller_opts_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = titled_project(dir.path());
+        let result = rename(json!({
+            "project": pro, "new_name": "Amp", "rewrite_title_blocks": false
+        }))
+        .await;
+        assert!(!result.is_error, "{:?}", body(&result));
+        let sheet = std::fs::read_to_string(dir.path().join("Amp.kicad_sch")).unwrap();
+        assert_eq!(sheet, ECC_SCH);
+
+        let refused = rename(json!({
+            "project": dir.path().join("Amp.kicad_pro"), "new_name": "Other",
+            "rewrite_title_blocks": "no"
+        }))
+        .await;
+        assert!(refused.is_error);
+        assert_eq!(body(&refused)["error"]["field"], "rewrite_title_blocks");
     }
 }
