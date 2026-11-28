@@ -315,7 +315,7 @@ described here, so its path does not answer "which file configured the server".
 `--config <path>` loads an explicit file and bypasses the search entirely; the
 list above is not consulted, and `get_installation_info` reports
 `source: "explicit_path"` with no skipped candidates. Relevant fields include `kicad_cli`,
-`kicad_binary`, `ipc_address`, `transport`, `http_address`, `jlcpcb_db_path`,
+`kicad_binary`, `ipc_address`, `ipc_board_discovery` (lets a call about a board not open at the configured endpoint use the one other KiCad endpoint that has it; see [CONFIGURATION.md](CONFIGURATION.md#a-board-open-in-another-kicad)), `transport`, `http_address`, `jlcpcb_db_path`,
 `log_level`, `auto_load_toolsets`, `eager_toolsets` (for clients that keep their first
 tool list; see [which clients](TROUBLESHOOTING.md#which-clients-see-a-loaded-toolset)), `call_tool_allow_writes` (lets the
 `call_tool` meta-tool run tools that are not read-only; see `docs/TOOL_SYSTEM.md`), and `kicad_cli_timeout_seconds` (timeout of

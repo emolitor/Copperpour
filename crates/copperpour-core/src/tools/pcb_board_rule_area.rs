@@ -560,7 +560,7 @@ fn parse_rect(value: &Value) -> Result<Vec<(i64, i64)>, CallToolResult> {
     Ok(vec![(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
 }
 
-fn parse_mm_coord(value: &Value, field: &str) -> Result<i64, CallToolResult> {
+pub(super) fn parse_mm_coord(value: &Value, field: &str) -> Result<i64, CallToolResult> {
     let Some(mm) = value.as_f64() else {
         return Err(invalid_arg(field, "must be a number of millimetres"));
     };
@@ -577,7 +577,7 @@ fn parse_mm_coord(value: &Value, field: &str) -> Result<i64, CallToolResult> {
     Ok(nm as i64)
 }
 
-fn twice_signed_area(points: &[(i64, i64)]) -> i128 {
+pub(super) fn twice_signed_area(points: &[(i64, i64)]) -> i128 {
     let mut sum: i128 = 0;
     for index in 0..points.len() {
         let (x1, y1) = points[index];
@@ -984,7 +984,7 @@ fn verify_created_readback(
     }
 }
 
-fn same_closed_polygon(expected: &[(i64, i64)], actual: &[(i64, i64)]) -> bool {
+pub(super) fn same_closed_polygon(expected: &[(i64, i64)], actual: &[(i64, i64)]) -> bool {
     if expected.len() != actual.len() || expected.is_empty() {
         return false;
     }

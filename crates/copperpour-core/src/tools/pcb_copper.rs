@@ -19,6 +19,7 @@ pub fn tools() -> Vec<ToolDef> {
         super::pcb_routing_delete::tool(),
         super::pcb_item_transform::tool(),
         super::pcb_zone_stitching::tool(),
+        super::pcb_board_zone_edit::tool(),
     ];
     tools.extend(super::pcb_teardrops::tools());
     tools

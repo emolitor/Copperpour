@@ -16,14 +16,14 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ZoneKind {
+pub(super) enum ZoneKind {
     Copper,
     RuleArea,
     Unsupported(&'static str),
 }
 
 impl ZoneKind {
-    fn as_str(&self) -> &'static str {
+    pub(super) fn as_str(&self) -> &'static str {
         match self {
             Self::Copper => "copper",
             Self::RuleArea => "rule_area",
@@ -33,27 +33,27 @@ impl ZoneKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ZoneRecord {
-    uuid: String,
-    name: String,
-    kind: ZoneKind,
-    layers: Vec<String>,
-    net: Option<String>,
+pub(super) struct ZoneRecord {
+    pub(super) uuid: String,
+    pub(super) name: String,
+    pub(super) kind: ZoneKind,
+    pub(super) layers: Vec<String>,
+    pub(super) net: Option<String>,
     span: Option<(usize, usize)>,
-    filled: Option<bool>,
+    pub(super) filled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
-struct ZoneInventory {
-    revision: String,
-    zones: Vec<ZoneRecord>,
+pub(super) struct ZoneInventory {
+    pub(super) revision: String,
+    pub(super) zones: Vec<ZoneRecord>,
 }
 
 pub(crate) fn tools() -> Vec<ToolDef> {
     vec![
         tool!(
             "list_zones",
-            "List copper fill zones and rule areas on the exact live or saved board. Returns stable UUIDs, names, kind, layers, net, source, and a revision token for a later exact deletion. A name filter limits returned rows only; the revision always covers the complete board.",
+            "List copper fill zones and rule areas on the exact live or saved board. Returns stable UUIDs, names, kind, layers, net, source, and a revision token for a later exact deletion (delete_zone) or in-place edit (edit_zone, live boards only). A name filter limits returned rows only; the revision always covers the complete board.",
             json!({
                 "type": "object",
                 "properties": {
@@ -432,7 +432,7 @@ fn live_delete_evidence(
 /// RefillZones is asynchronous: GetOpenDocuments can answer while item reads
 /// still return AS_BUSY. Retry only read operations with that explicit response,
 /// and require two stable complete inventories before reporting readiness.
-fn read_settled_inventory(
+pub(super) fn read_settled_inventory(
     timeout: std::time::Duration,
     mut read: impl FnMut() -> anyhow::Result<ZoneInventory>,
 ) -> anyhow::Result<ZoneInventory> {
@@ -473,11 +473,21 @@ pub(super) fn read_settled_by_key<T, K: PartialEq>(
     }
 }
 
-fn live_inventory(
+pub(super) fn live_inventory(
     client: &KiCadIpcClient,
     document: kiapi::common::types::DocumentSpecifier,
     board_path: &Path,
 ) -> anyhow::Result<ZoneInventory> {
+    live_inventory_with_snapshot(client, document, board_path).map(|(inventory, _)| inventory)
+}
+
+/// As [`live_inventory`], also returning the complete board text the
+/// revision covers, for a caller that compares it after a commit.
+pub(super) fn live_inventory_with_snapshot(
+    client: &KiCadIpcClient,
+    document: kiapi::common::types::DocumentSpecifier,
+    board_path: &Path,
+) -> anyhow::Result<(ZoneInventory, String)> {
     let before = client.save_document_to_string_in(document.clone())?;
     let items = client.get_items_in(
         document.clone(),
@@ -494,10 +504,11 @@ fn live_inventory(
         before == after,
         "KiCad board changed while the complete zone inventory was read"
     );
-    Ok(ZoneInventory {
+    let inventory = ZoneInventory {
         revision: revision(board_path, "ipc", &before)?,
         zones,
-    })
+    };
+    Ok((inventory, before))
 }
 
 fn same_inventory(left: &[ZoneRecord], right: &[ZoneRecord]) -> bool {
@@ -525,7 +536,9 @@ fn same_inventory(left: &[ZoneRecord], right: &[ZoneRecord]) -> bool {
     left == right
 }
 
-fn zone_invariant(zone: &ZoneRecord) -> (&str, &str, &str, &Option<String>, &Vec<String>) {
+pub(super) fn zone_invariant(
+    zone: &ZoneRecord,
+) -> (&str, &str, &str, &Option<String>, &Vec<String>) {
     (
         zone.uuid.as_str(),
         zone.name.as_str(),
@@ -947,7 +960,7 @@ fn revision(board_path: &Path, source: &str, snapshot: &str) -> anyhow::Result<S
     Ok(format!("sha256:{}", encode_hex(&digest.finalize())))
 }
 
-fn zone_json(zone: &ZoneRecord) -> Value {
+pub(super) fn zone_json(zone: &ZoneRecord) -> Value {
     json!({
         "uuid": zone.uuid,
         "name": zone.name,
@@ -957,7 +970,7 @@ fn zone_json(zone: &ZoneRecord) -> Value {
     })
 }
 
-fn canonical_board(args: &Value) -> Result<PathBuf, CallToolResult> {
+pub(super) fn canonical_board(args: &Value) -> Result<PathBuf, CallToolResult> {
     let path = get_path(args, "board").map_err(|error| {
         let message = error.to_string();
         CallToolResult::error_kind(

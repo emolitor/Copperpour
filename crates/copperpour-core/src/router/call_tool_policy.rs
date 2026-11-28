@@ -269,6 +269,7 @@ pub const OTHER_TOOLS: &[&str] = &[
     "edit_sheet_pin",
     "edit_symbol_pin",
     "edit_symbol_pins",
+    "edit_zone",
     "enrich_datasheets",
     "exchange_schematic_wires_and_labels",
     "export_3d",

@@ -84,6 +84,28 @@ const CALL_TOOL: &str = "call_tool";
 /// (#722). JSON-object responses receive a top-level `guidance_notice` field so
 /// callers parsing `content[0].text` as JSON remain valid; non-object responses
 /// receive an additional text content block.
+/// Add what board binding disclosed about the KiCad endpoint to a JSON result
+/// body: `ipc_endpoint` always, `ipc_board_discovery_hint` only to an error,
+/// where it explains a board reported not open. Keys a tool set itself win.
+fn attach_ipc_endpoint_notes(result: &mut CallToolResult, notes: serde_json::Map<String, Value>) {
+    if notes.is_empty() {
+        return;
+    }
+    let Some(ToolContent::Text { text }) = result.content.first_mut() else {
+        return;
+    };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    for (key, value) in notes {
+        if key == "ipc_board_discovery_hint" && !result.is_error {
+            continue;
+        }
+        map.entry(key).or_insert(value);
+    }
+    *text = Value::Object(map).to_string();
+}
+
 fn attach_guidance_notice(result: &mut CallToolResult, notice: String) {
     for content in &mut result.content {
         if let ToolContent::Text { text } = content {
@@ -575,7 +597,10 @@ impl McpHandler {
             "tool_call_start"
         );
 
-        let (mut result, status, error_kind) = self.dispatch_tool(&params.name, &args).await;
+        let ((mut result, status, error_kind), endpoint_notes) =
+            crate::tools::collecting_ipc_endpoint_notes(self.dispatch_tool(&params.name, &args))
+                .await;
+        attach_ipc_endpoint_notes(&mut result, endpoint_notes);
         #[cfg(feature = "issue-reporting")]
         if let Some(kind) = error_kind.as_deref() {
             if matches!(kind, "handler_error" | "mutation_outcome_uncertain")
@@ -934,6 +959,18 @@ impl McpHandler {
     /// that was detected at startup, or not found at all.
     pub fn enable_ipc_rediscovery(&self) {
         self.ctx.enable_ipc_rediscovery();
+    }
+
+    /// The operator's `ipc_board_discovery = true`: a board-bound call whose
+    /// configured endpoint does not hold the board may use the one other
+    /// KiCad endpoint that does, and says so in its result.
+    pub fn enable_ipc_board_discovery(&self) {
+        self.ctx.enable_ipc_board_discovery();
+    }
+
+    /// Whether `ipc_board_discovery` is on for this server.
+    pub fn ipc_board_discovery_enabled(&self) -> bool {
+        self.ctx.ipc_board_discovery_enabled()
     }
 
     #[cfg(all(test, unix))]

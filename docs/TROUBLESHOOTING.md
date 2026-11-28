@@ -233,7 +233,11 @@ When the address came from that probe, or nothing was found, Copperpour probes
 again on every IPC call. So the order in which the AI client and KiCad start no
 longer matters, and a KiCad restarted while the server runs is found again
 without restarting the server. A configured `ipc_address` or `KICAD_API_SOCKET`
-is used as given and never replaced.
+is used as given and never replaced. The exception is opt-in: with
+`ipc_board_discovery = true`, a call about a board the configured KiCad does
+not have open asks the other KiCad sockets and uses the one that has exactly
+that board, naming it in `ipc_endpoint`. See
+[A board open in another KiCad](CONFIGURATION.md#a-board-open-in-another-kicad).
 
 **A stale `api.lock`.** KiCad 10 binds `api.sock` only while it holds
 `<temp dir>/kicad/api.lock`. If a session that crashed left that lock behind,

@@ -99,6 +99,22 @@ pub struct Config {
     #[serde(alias = "ipc_socket_path")]
     pub ipc_address: String,
 
+    /// Let a call about a board look past a configured `ipc_address` or
+    /// `KICAD_API_SOCKET` that does not have that board open. Off by default:
+    /// a configured address is then the only KiCad endpoint a call talks to.
+    ///
+    /// With it on, the configured endpoint is still asked first, and its
+    /// answer stands unless it proves the board is not open there (another
+    /// board open, no PCB editor, or nothing listening). Only then are KiCad's
+    /// other sockets in the same socket directory asked, and the one that
+    /// reports exactly the requested board is used; when two do, the call is
+    /// refused as ambiguous, and when none does, the configured endpoint's
+    /// answer stands. A result reached this way names the endpoint it used in
+    /// `ipc_endpoint`. Has no effect when the address is discovered rather
+    /// than configured, since discovery already asks every socket.
+    #[serde(default)]
+    pub ipc_board_discovery: bool,
+
     /// MCP server transport mode
     #[serde(default)]
     pub transport: TransportMode,
@@ -267,6 +283,13 @@ impl Config {
     /// Both entry points call this on the handler they built, as they call
     /// `apply_to_process` before building it.
     pub fn apply_to_handler(&self, handler: &copperpour_core::mcp::handler::McpHandler) {
+        if self.ipc_board_discovery {
+            handler.enable_ipc_board_discovery();
+            info!(
+                "ipc_board_discovery is on: a board not open at the configured KiCad endpoint is \
+                 looked for at KiCad's other sockets"
+            );
+        }
         if self.call_tool_allow_writes {
             handler.allow_call_tool_writes();
             warn!(
@@ -464,6 +487,7 @@ impl Default for Config {
             project_dir: None,
             // Blank until `resolve_ipc_address` fills it in.
             ipc_address: String::new(),
+            ipc_board_discovery: false,
             transport: TransportMode::default(),
             http_address: default_http_address(),
             jlcpcb_db_path: None,
@@ -622,6 +646,31 @@ mod tests {
         let c = Config::load_from(f.path()).unwrap();
         assert_eq!(c.kicad_cli_timeout_seconds, 600);
         assert_eq!(Config::default().kicad_cli_timeout_seconds, 600);
+    }
+
+    /// A configured endpoint is used alone unless the configuration file
+    /// turns `ipc_board_discovery` on, and the handler learns it only through
+    /// `apply_to_handler`.
+    #[tokio::test]
+    async fn ipc_board_discovery_is_off_unless_configured() {
+        let off = Config::load_from(write_temp("toml", "").path()).unwrap();
+        assert!(!off.ipc_board_discovery);
+        assert!(!Config::default().ipc_board_discovery);
+        let toml = write_temp("toml", "ipc_board_discovery = true\n");
+        let json = write_temp("json", r#"{"ipc_board_discovery": true}"#);
+        for (config, expected) in [
+            (off, false),
+            (Config::load_from(toml.path()).unwrap(), true),
+            (Config::load_from(json.path()).unwrap(), true),
+        ] {
+            assert_eq!(config.ipc_board_discovery, expected);
+            let handler = copperpour_core::mcp::handler::McpHandler::new(config.apply_to_process())
+                .await
+                .unwrap();
+            assert!(!handler.ipc_board_discovery_enabled());
+            config.apply_to_handler(&handler);
+            assert_eq!(handler.ipc_board_discovery_enabled(), expected);
+        }
     }
 
     /// `call_tool` stays read-only unless the configuration file says

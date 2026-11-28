@@ -63,6 +63,7 @@ mod pad_primitives;
 pub mod pcb_board;
 mod pcb_board_outline;
 pub mod pcb_board_rule_area;
+mod pcb_board_zone_edit;
 mod pcb_board_zones;
 pub mod pcb_components;
 pub mod pcb_copper;
@@ -438,6 +439,12 @@ pub struct ToolContext {
     /// `KICAD_API_SOCKET` address stays authoritative, and test contexts keep
     /// the address they set.
     ipc_rediscovery: std::sync::atomic::AtomicBool,
+    /// The operator's `ipc_board_discovery`: when the configured endpoint
+    /// proves it does not hold a requested board, ask KiCad's other sockets
+    /// and use the one that holds exactly that board. Off by default, so a
+    /// configured `ipc_address` or `KICAD_API_SOCKET` stays the only endpoint
+    /// a call talks to (#32). Never set from a tool argument.
+    ipc_board_discovery: std::sync::atomic::AtomicBool,
     /// Serializes rediscovery probes and backs off re-pinging a candidate set
     /// none of whose sockets answered, so rapid or concurrent calls do not
     /// spin on dead sockets (#32).
@@ -495,6 +502,7 @@ impl ToolContext {
             guidance: std::sync::OnceLock::new(),
             prerequisite_health: Default::default(),
             ipc_rediscovery: std::sync::atomic::AtomicBool::new(false),
+            ipc_board_discovery: std::sync::atomic::AtomicBool::new(false),
             ipc_probe_backoff: std::sync::Mutex::new(IpcProbeBackoff::default()),
             selected_ipc_endpoint: std::sync::Mutex::new(None),
             opening_board: tokio::sync::Mutex::new(()),
@@ -533,6 +541,18 @@ impl ToolContext {
     pub fn enable_ipc_rediscovery(&self) {
         self.ipc_rediscovery
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let board-bound calls look past a configured endpoint that does not
+    /// hold the requested board (see `ipc_board_discovery`).
+    pub fn enable_ipc_board_discovery(&self) {
+        self.ipc_board_discovery
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn ipc_board_discovery_enabled(&self) -> bool {
+        self.ipc_board_discovery
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The IPC endpoint for this call. Read it once per call and use the same
@@ -1619,6 +1639,32 @@ where
         alternatives.insert(0, chosen);
         endpoint = IpcEndpoint::Ambiguous(std::mem::take(&mut alternatives));
     }
+    // A configured endpoint (`ipc_address` or `KICAD_API_SOCKET`) is asked
+    // first and alone. Its siblings are only listed here, from metadata; they
+    // are asked only with `ipc_board_discovery` on, and only once the
+    // configured endpoint proves it does not hold the board.
+    let mut configured = None;
+    let mut unconsulted = Vec::new();
+    if origin == IpcEndpointOrigin::Startup && !ctx.rediscovers_ipc() {
+        if let IpcEndpoint::Address(address) = &endpoint {
+            if !address.is_empty() {
+                let others: Vec<String> = ctx
+                    .ipc_candidates()
+                    .into_iter()
+                    .filter(|candidate| !same_ipc_endpoint(candidate, address))
+                    .collect();
+                if others.is_empty() {
+                    // Nothing else to ask, and nothing to mention.
+                } else if ctx.ipc_board_discovery_enabled() {
+                    configured = Some(address.clone());
+                    alternatives = others;
+                } else {
+                    unconsulted = others;
+                }
+            }
+        }
+    }
+    let discovering = configured.is_some();
     let (candidates, f, primary_failure) = match endpoint {
         IpcEndpoint::Ambiguous(candidates) => (candidates, f, None),
         endpoint @ IpcEndpoint::Address(_) => {
@@ -1639,8 +1685,12 @@ where
                             return Err(error);
                         }
                         // Discovery chose where to ask first, not which other
-                        // editors can be ruled out for this board.
-                        if !alternatives.is_empty() {
+                        // editors can be ruled out for this board. A
+                        // configured endpoint's own failure stays its answer
+                        // unless it proves the board is not open there.
+                        if !alternatives.is_empty()
+                            && (!discovering || candidate_does_not_hold_board(&error))
+                        {
                             return Ok(Continue((alternatives, error, f)));
                         }
                         if let Some(absence) = BoardEditorAbsence::from_error(&error) {
@@ -1674,24 +1724,39 @@ where
                     }
                     (candidates, f, Some((chosen, error)))
                 }
-                Ok(Break(binding)) => return Ok(Ok(binding)),
-                Err(error) => return Ok(Err(error)),
+                Ok(Break(binding)) => {
+                    if matches!(binding, BoardBinding::Unserved { .. }) {
+                        note_unconsulted_endpoints(&chosen, &unconsulted);
+                    }
+                    return Ok(Ok(binding));
+                }
+                Err(failure) => {
+                    if failure_proves_board_absent(&failure) {
+                        note_unconsulted_endpoints(&chosen, &unconsulted);
+                    }
+                    return Ok(Err(failure));
+                }
             }
         }
     };
     match resolve_ambiguous_board_endpoint(&candidates, &requested, preferred.as_deref(), &memory)
         .await?
     {
-        AmbiguousBoardResolution::Unique(bound) => tokio::task::spawn_blocking(move || {
-            f(&bound.client, bound.document)
-                .map(BoardBinding::Bound)
-                .map_err(|error| {
-                    warn_if_ipc_unreachable(&bound.address, &error);
-                    copperpour_ipc::IpcFailure::from_error(error)
-                })
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("Thread error: {e}")),
+        AmbiguousBoardResolution::Unique(bound) => {
+            if let Some(configured) = &configured {
+                note_discovered_endpoint(configured, &bound.address, &requested);
+            }
+            tokio::task::spawn_blocking(move || {
+                f(&bound.client, bound.document)
+                    .map(BoardBinding::Bound)
+                    .map_err(|error| {
+                        warn_if_ipc_unreachable(&bound.address, &error);
+                        copperpour_ipc::IpcFailure::from_error(error)
+                    })
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Thread error: {e}"))
+        }
         AmbiguousBoardResolution::MultipleHolders(holders) => {
             let error = copperpour_ipc::BoardTargetError::AmbiguousDocument {
                 requested: copperpour_sexp::paths::display_path(&requested),
@@ -1781,6 +1846,100 @@ where
             .await
         }
     }
+}
+
+tokio::task_local! {
+    /// What board binding disclosed about the KiCad endpoint of the tool call
+    /// being handled: keys for its result body (see
+    /// [`collecting_ipc_endpoint_notes`]).
+    static IPC_ENDPOINT_NOTES: std::cell::RefCell<serde_json::Map<String, Value>>;
+}
+
+/// Run one tool call, returning what board binding disclosed about the
+/// endpoint it used. Dispatch adds these keys to the result body, so every
+/// board-bound tool discloses an endpoint other than the configured one
+/// without each tool carrying it.
+pub(crate) async fn collecting_ipc_endpoint_notes<F: std::future::Future>(
+    future: F,
+) -> (F::Output, serde_json::Map<String, Value>) {
+    IPC_ENDPOINT_NOTES
+        .scope(
+            std::cell::RefCell::new(serde_json::Map::new()),
+            async move {
+                let output = future.await;
+                let notes = IPC_ENDPOINT_NOTES.with(|notes| notes.take());
+                (output, notes)
+            },
+        )
+        .await
+}
+
+fn note_ipc_endpoint(key: &str, value: Value) {
+    let _ = IPC_ENDPOINT_NOTES.try_with(|notes| {
+        notes.borrow_mut().entry(key).or_insert(value);
+    });
+}
+
+/// `ipc_board_discovery` bound the board through an endpoint other than the
+/// configured one: say which, and why.
+fn note_discovered_endpoint(configured: &str, used: &str, requested: &std::path::Path) {
+    note_ipc_endpoint(
+        "ipc_endpoint",
+        serde_json::json!({
+            "address": copperpour_ipc::redact_endpoint(used),
+            "configured_address": copperpour_ipc::redact_endpoint(configured),
+            "selected_by": "ipc_board_discovery",
+            "reason": format!(
+                "the configured endpoint does not have {} open; this was the only other KiCad \
+                 endpoint reporting it open",
+                copperpour_sexp::paths::display_path(requested)
+            ),
+        }),
+    );
+}
+
+/// The configured endpoint does not hold the board and other KiCad sockets
+/// exist that were not asked: say how to let a call use them.
+fn note_unconsulted_endpoints(configured: &str, others: &[String]) {
+    if others.is_empty() {
+        return;
+    }
+    let others = others
+        .iter()
+        .map(|address| copperpour_ipc::redact_endpoint(address))
+        .collect::<Vec<_>>()
+        .join(", ");
+    note_ipc_endpoint(
+        "ipc_board_discovery_hint",
+        Value::String(format!(
+            "The configured KiCad endpoint {} does not have this board open. Other KiCad \
+             endpoints exist ({others}) and were not asked, because a configured ipc_address or \
+             KICAD_API_SOCKET is used alone. If the board is open in another KiCad, set \
+             ipc_board_discovery = true in the server configuration, or set ipc_address to that \
+             KiCad's endpoint, and restart the server.",
+            copperpour_ipc::redact_endpoint(configured)
+        )),
+    );
+}
+
+/// Whether a binding failure proves the endpoint does not hold the board, as
+/// opposed to a busy, refusing or unreadable editor.
+fn failure_proves_board_absent(failure: &copperpour_ipc::IpcFailure) -> bool {
+    match failure {
+        copperpour_ipc::IpcFailure::Target { error, .. } => error.proves_not_open(),
+        copperpour_ipc::IpcFailure::Unreachable { reason, .. } => {
+            *reason == copperpour_ipc::UnreachableReason::NoListener
+        }
+        _ => false,
+    }
+}
+
+/// Whether two IPC addresses name the same socket, with or without the
+/// `ipc://` scheme and, on Windows, regardless of case and separators.
+fn same_ipc_endpoint(a: &str, b: &str) -> bool {
+    let path =
+        |address: &str| std::path::PathBuf::from(address.strip_prefix("ipc://").unwrap_or(address));
+    verification::same_socket_path(&path(a), &path(b))
 }
 
 /// Run `f` against KiCad's IPC API, reporting a failure as its message.
@@ -6506,6 +6665,181 @@ pub(super) mod multi_endpoint_discovery_tests {
             stackup["recovery"]["cause"], "no_pcb_editor_at_endpoint",
             "{stackup}"
         );
+        // The sibling was not asked, but the refusal says how to allow it.
+        let hint = stackup["ipc_board_discovery_hint"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(hint.contains("ipc_board_discovery = true"), "{stackup}");
+        assert!(stackup.get("ipc_endpoint").is_none(), "{stackup}");
+    }
+
+    /// A configured endpoint plus the sibling sockets of `kicad_dir`, served
+    /// with `ipc_board_discovery` on.
+    #[cfg(unix)]
+    async fn discovering_handler(configured: String, kicad_dir: std::path::PathBuf) -> McpHandler {
+        let handler = McpHandler::new(ServerConfig {
+            ipc_address: configured,
+            eager_toolsets: true,
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        handler.enable_ipc_board_discovery();
+        handler.set_ipc_kicad_dir_for_test(kicad_dir);
+        handler
+    }
+
+    /// A temporary `kicad` socket directory, a board, and the address of a
+    /// socket `name` in that directory.
+    #[cfg(unix)]
+    fn socket_dir() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let kicad_dir = dir.path().join("kicad");
+        std::fs::create_dir_all(&kicad_dir).unwrap();
+        let board = dir.path().join("demo.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb (version 20260101))\n").unwrap();
+        (dir, kicad_dir, board)
+    }
+
+    #[cfg(unix)]
+    fn socket_at(kicad_dir: &std::path::Path, name: &str) -> String {
+        format!("ipc://{}", kicad_dir.join(name).display())
+    }
+
+    /// With `ipc_board_discovery` on, a configured endpoint that does not
+    /// hold the board gives way to the one sibling KiCad that does, and the
+    /// result names the endpoint used.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_board_discovery_binds_the_sibling_that_holds_the_board_and_says_so() {
+        let (_dir, kicad_dir, board) = socket_dir();
+        let manager_addr = socket_at(&kicad_dir, "api.sock");
+        let pcb_addr = socket_at(&kicad_dir, &format!("api-{}.sock", std::process::id()));
+        let _manager = MockIpcServer::spawn_at(manager_addr.clone(), manager_response);
+        let _pcb = MockIpcServer::spawn_at(
+            pcb_addr.clone(),
+            pcb_editor_response(board_document(&board)),
+        );
+        let handler = discovering_handler(manager_addr.clone(), kicad_dir).await;
+
+        let (is_error, stackup) =
+            call_served(&handler, 1, "get_board_stackup", json!({ "board": board })).await;
+        assert!(!is_error, "the sibling holds the board: {stackup}");
+        assert_eq!(stackup["ipc_endpoint"]["address"], pcb_addr, "{stackup}");
+        assert_eq!(
+            stackup["ipc_endpoint"]["configured_address"], manager_addr,
+            "{stackup}"
+        );
+        assert_eq!(
+            stackup["ipc_endpoint"]["selected_by"], "ipc_board_discovery",
+            "{stackup}"
+        );
+    }
+
+    /// The configured endpoint is asked first: when it holds the board, no
+    /// sibling is asked, though one holding the same board would make the
+    /// choice ambiguous.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_board_discovery_keeps_a_configured_endpoint_that_holds_the_board() {
+        let (_dir, kicad_dir, board) = socket_dir();
+        let configured = socket_at(&kicad_dir, "api.sock");
+        let sibling = socket_at(&kicad_dir, &format!("api-{}.sock", std::process::id()));
+        let _configured = MockIpcServer::spawn_at(
+            configured.clone(),
+            pcb_editor_response(board_document(&board)),
+        );
+        let _sibling =
+            MockIpcServer::spawn_at(sibling, pcb_editor_response(board_document(&board)));
+        let handler = discovering_handler(configured, kicad_dir).await;
+
+        let (is_error, stackup) =
+            call_served(&handler, 1, "get_board_stackup", json!({ "board": board })).await;
+        assert!(!is_error, "{stackup}");
+        assert!(stackup.get("ipc_endpoint").is_none(), "{stackup}");
+    }
+
+    /// Two siblings reporting the same board: none is guessed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_board_discovery_refuses_two_siblings_holding_the_board() {
+        let (_dir, kicad_dir, board) = socket_dir();
+        let manager_addr = socket_at(&kicad_dir, "api.sock");
+        let _manager = MockIpcServer::spawn_at(manager_addr.clone(), manager_response);
+        // Two live process ids: this test's and init's.
+        let _first = MockIpcServer::spawn_at(
+            socket_at(&kicad_dir, &format!("api-{}.sock", std::process::id())),
+            pcb_editor_response(board_document(&board)),
+        );
+        let _second = MockIpcServer::spawn_at(
+            socket_at(&kicad_dir, "api-1.sock"),
+            pcb_editor_response(board_document(&board)),
+        );
+        let handler = discovering_handler(manager_addr, kicad_dir).await;
+
+        let (is_error, stackup) =
+            call_served(&handler, 1, "get_board_stackup", json!({ "board": board })).await;
+        assert!(is_error, "two holders must refuse: {stackup}");
+        assert_eq!(stackup["error"]["kind"], "ambiguous_target", "{stackup}");
+        assert_eq!(
+            stackup["error"]["candidates"].as_array().map(Vec::len),
+            Some(2),
+            "{stackup}"
+        );
+        assert!(stackup.get("ipc_endpoint").is_none(), "{stackup}");
+    }
+
+    /// A configured endpoint that is busy has not shown the board is absent:
+    /// its answer stands, and no sibling is used in its place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_board_discovery_keeps_a_busy_configured_endpoints_answer() {
+        let (_dir, kicad_dir, board) = socket_dir();
+        let configured = socket_at(&kicad_dir, "api.sock");
+        let _configured = MockIpcServer::spawn_at(configured.clone(), |_| {
+            reply(
+                kiapi::common::ApiStatusCode::AsNotReady,
+                "KiCad is busy",
+                None,
+            )
+        });
+        let _sibling = MockIpcServer::spawn_at(
+            socket_at(&kicad_dir, &format!("api-{}.sock", std::process::id())),
+            pcb_editor_response(board_document(&board)),
+        );
+        let handler = discovering_handler(configured, kicad_dir).await;
+
+        let (is_error, stackup) =
+            call_served(&handler, 1, "get_board_stackup", json!({ "board": board })).await;
+        assert!(
+            is_error,
+            "a busy configured KiCad must not be bypassed: {stackup}"
+        );
+        assert_eq!(
+            stackup["recovery"]["evidence"]["status"], "AS_NOT_READY",
+            "the configured endpoint's own answer: {stackup}"
+        );
+        assert!(stackup.get("ipc_endpoint").is_none(), "{stackup}");
+    }
+
+    /// A sibling holding another board is not a holder of this one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn served_board_discovery_never_binds_a_sibling_holding_another_board() {
+        let (dir, kicad_dir, board) = socket_dir();
+        let other = dir.path().join("other.kicad_pcb");
+        let manager_addr = socket_at(&kicad_dir, "api.sock");
+        let _manager = MockIpcServer::spawn_at(manager_addr.clone(), manager_response);
+        let _pcb = MockIpcServer::spawn_at(
+            socket_at(&kicad_dir, &format!("api-{}.sock", std::process::id())),
+            pcb_editor_response(board_document(&other)),
+        );
+        let handler = discovering_handler(manager_addr, kicad_dir).await;
+
+        let (is_error, stackup) =
+            call_served(&handler, 1, "get_board_stackup", json!({ "board": board })).await;
+        assert!(is_error, "no endpoint holds the board: {stackup}");
+        assert!(stackup.get("ipc_endpoint").is_none(), "{stackup}");
     }
 
     #[tokio::test]

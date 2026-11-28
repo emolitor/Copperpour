@@ -1505,7 +1505,7 @@ impl Looking {
     }
 }
 
-fn same_socket_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_socket_path(a: &Path, b: &Path) -> bool {
     same_socket_path_for(a, b, cfg!(windows))
 }
 
