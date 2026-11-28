@@ -254,7 +254,8 @@ type NetClassNames = BTreeMap<String, String>;
 /// 3 adds the copper-zone inventory, `zones` (#430).
 /// 4 adds each component's pads on no copper layer, `non_copper_pads` (#458).
 /// 5 adds the rule-area keep-out inventory, `rule_areas` (#81).
-pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 5;
+/// 6 adds the nets the export left out of routing, `unrouted_nets`.
+pub(crate) const MANIFEST_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Manifest {
@@ -274,6 +275,10 @@ struct Manifest {
     /// Absent before schema 5, which had no rule areas (#81).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rule_areas: Vec<ManifestRuleArea>,
+    /// Nets in the DSN without pins, so the router adds no copper to them;
+    /// absent before schema 6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unrouted_nets: Vec<String>,
 }
 
 /// How many copper zones of one net cover one copper layer.
@@ -426,6 +431,9 @@ pub(crate) struct RoutingSnapshot {
     locked_routing: LockedRouting,
     zones: Vec<CopperZoneModel>,
     rule_areas: Vec<RuleAreaModel>,
+    /// Nets left out of routing: written without pins, so the router adds no
+    /// copper to them, while their planes and locked copper stay.
+    unrouted_nets: BTreeSet<String>,
 }
 
 pub(crate) fn prepare_export(
@@ -510,6 +518,7 @@ pub(crate) fn prepare_export(
         locked_routing,
         zones,
         rule_areas,
+        unrouted_nets: BTreeSet::new(),
     })
 }
 
@@ -523,6 +532,63 @@ pub(crate) fn export_dsn(
 }
 
 impl RoutingSnapshot {
+    /// Route only the nets in `only`, or every net but those in `except`.
+    /// Every named net must have a pad on the board, and at least one net
+    /// must remain to route.
+    pub(crate) fn select_routed_nets(
+        &mut self,
+        only: Option<&BTreeSet<String>>,
+        except: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        let named = only.into_iter().chain(except).flatten();
+        let unknown: Vec<_> = named
+            .filter(|net| !self.net_pins.contains_key(*net))
+            .cloned()
+            .collect();
+        if !unknown.is_empty() {
+            bail!(
+                "no pad on the board is on net(s) {}",
+                unknown
+                    .iter()
+                    .map(|net| format!("'{net}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        self.unrouted_nets = match (only, except) {
+            (Some(only), None) => self
+                .net_pins
+                .keys()
+                .filter(|net| !only.contains(*net))
+                .cloned()
+                .collect(),
+            (None, Some(except)) => except.clone(),
+            (None, None) => BTreeSet::new(),
+            (Some(_), Some(_)) => bail!("give nets_to_route or nets_not_to_route, not both"),
+        };
+        if self.unrouted_nets.len() == self.net_pins.len() {
+            bail!("the selection leaves no net to route");
+        }
+        Ok(())
+    }
+
+    /// Nets the export leaves out of routing.
+    pub(crate) fn unrouted_nets(&self) -> &BTreeSet<String> {
+        &self.unrouted_nets
+    }
+
+    /// Each net's DSN class: its rule group's class, or that group's
+    /// unrouted class for a net left out of routing.
+    fn routed_net_classes(&self) -> NetClassNames {
+        let mut classes = self.net_classes.clone();
+        for (index, nets) in self.class_nets.values().enumerate() {
+            for net in nets.iter().filter(|net| self.unrouted_nets.contains(*net)) {
+                classes.insert(net.clone(), unrouted_class_name(index));
+            }
+        }
+        classes
+    }
+
     pub(crate) fn export_rust(&self) -> Result<ExportBundle> {
         let outline = simple_closed_outline(
             &self.tree,
@@ -536,12 +602,13 @@ impl RoutingSnapshot {
             &self.footprints,
             &self.net_pins,
             &self.class_nets,
-            &self.net_classes,
+            &self.routed_net_classes(),
             &self.padstack_names,
             &self.via_names,
             &self.locked_routing,
             &self.zones,
             &self.rule_areas,
+            &self.unrouted_nets,
         )?;
         self.bundle(serialize_and_validate(pcb)?, RUST_OUTLINE)
     }
@@ -553,12 +620,13 @@ impl RoutingSnapshot {
             &self.copper_layers,
             &self.footprints,
             &self.net_pins,
-            &self.net_classes,
+            &self.routed_net_classes(),
             &self.padstack_names,
             &self.via_names,
             &self.locked_routing,
             &self.zones,
             &self.rule_areas,
+            &self.unrouted_nets,
             outline,
         )?;
         Ok(ExportBundle {
@@ -593,6 +661,16 @@ const RUST_OUTLINE: &str = "one closed loop of Edge.Cuts lines and circular arcs
 /// The DSN name of the `index`th net class, shared with the manifest.
 fn class_name(index: usize) -> String {
     format!("copperpour_class_{:04}", index + 1)
+}
+
+/// Prefix of the DSN classes that hold nets left out of routing.
+/// `route_specctra_dsn` tells Freerouting to ignore every class named so.
+pub(crate) const UNROUTED_CLASS_PREFIX: &str = "copperpour_unrouted_";
+
+/// The DSN name of the class holding the `index`th rule group's nets that
+/// are left out of routing: same rules, a name Freerouting is told to ignore.
+fn unrouted_class_name(index: usize) -> String {
+    format!("{UNROUTED_CLASS_PREFIX}{:04}", index + 1)
 }
 
 fn normalize_rules(

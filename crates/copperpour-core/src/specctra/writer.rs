@@ -3,10 +3,9 @@
 use super::board::{rule_area_inventory, zone_inventory};
 use super::outline::closed_outline;
 use super::{
-    class_name, CopperZoneModel, FootprintModel, LockedRouting, Manifest, ManifestComponent,
-    ManifestLayer, ManifestNet, ManifestNonCopperPad, ManifestPadstack, ManifestPin, PadShape,
-    PadstackKey, RuleAreaModel, RuleKey, Side, SupportedProfile, DSN_RESOLUTION,
-    MANIFEST_SCHEMA_VERSION,
+    CopperZoneModel, FootprintModel, LockedRouting, Manifest, ManifestComponent, ManifestLayer,
+    ManifestNet, ManifestNonCopperPad, ManifestPadstack, ManifestPin, PadShape, PadstackKey,
+    RuleAreaModel, RuleKey, Side, SupportedProfile, DSN_RESOLUTION, MANIFEST_SCHEMA_VERSION,
 };
 use anyhow::{bail, Context, Result};
 use specctra::read::{ListTokenizer, ReadDsn};
@@ -15,6 +14,11 @@ use specctra::write::{ListWriter, WriteSes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Cursor};
 use std::path::Path;
+
+/// The class `net_classes` gives the first of `nets` (all of which share it).
+fn net_classes_name(net_classes: &BTreeMap<String, String>, nets: &[String]) -> Option<String> {
+    nets.first().map(|net| net_classes[net].clone())
+}
 
 fn dsn_closed_polygon(layer: &str, outline: &[(i64, i64)]) -> dsn::Polygon {
     dsn::Polygon {
@@ -46,6 +50,7 @@ pub(super) fn build_pcb(
     locked_routing: &LockedRouting,
     zones: &[CopperZoneModel],
     rule_areas: &[RuleAreaModel],
+    unrouted_nets: &BTreeSet<String>,
 ) -> Result<dsn::Pcb> {
     let default_rule = class_nets
         .keys()
@@ -142,22 +147,36 @@ pub(super) fn build_pcb(
             }),
         })
         .collect();
+    // A net left out of routing keeps its pins, so its locked copper stays
+    // joined through its pads, but sits in its rule group's unrouted class,
+    // which route_specctra_dsn tells Freerouting to ignore.
     let classes = class_nets
         .iter()
-        .enumerate()
-        .map(|(index, (rule, nets))| dsn::Class {
-            name: class_name(index),
-            nets: nets.clone(),
-            circuit: dsn::Circuit {
-                use_via: via_names[rule].clone(),
-            },
-            rule: dsn::Rule {
-                width: rule.track_width_um as f32,
-                clearances: vec![dsn::Clearance {
-                    value: rule.clearance_um as f32,
-                    r#type: None,
-                }],
-            },
+        .flat_map(|(rule, nets)| {
+            let (unrouted, routed): (Vec<String>, Vec<String>) = nets
+                .iter()
+                .cloned()
+                .partition(|net| unrouted_nets.contains(net));
+            [
+                (net_classes_name(net_classes, &routed), routed),
+                (net_classes_name(net_classes, &unrouted), unrouted),
+            ]
+            .into_iter()
+            .filter_map(|(name, nets)| name.map(|name| (name, nets)))
+            .map(move |(name, nets)| dsn::Class {
+                name,
+                nets,
+                circuit: dsn::Circuit {
+                    use_via: via_names[rule].clone(),
+                },
+                rule: dsn::Rule {
+                    width: rule.track_width_um as f32,
+                    clearances: vec![dsn::Clearance {
+                        value: rule.clearance_um as f32,
+                        r#type: None,
+                    }],
+                },
+            })
         })
         .collect();
     debug_assert_eq!(net_classes.len(), net_pins.len());
@@ -444,6 +463,7 @@ pub(super) fn build_manifest(
     locked_routing: &LockedRouting,
     zones: &[CopperZoneModel],
     rule_areas: &[RuleAreaModel],
+    unrouted_nets: &BTreeSet<String>,
     outline: &str,
 ) -> Result<String> {
     let components = footprints
@@ -546,6 +566,7 @@ pub(super) fn build_manifest(
         padstacks,
         zones: zone_inventory(zones),
         rule_areas: rule_area_inventory(rule_areas),
+        unrouted_nets: unrouted_nets.iter().cloned().collect(),
     })
     .context("serialize routing manifest")
 }

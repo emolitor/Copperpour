@@ -3073,3 +3073,80 @@ fn rule_areas_that_keepouts_cannot_describe_are_refused() {
         serde_json::json!(["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
     );
 }
+
+/// A net left out of routing keeps its pins, so its locked copper stays
+/// joined through its pads, but moves to its rule group's unrouted class,
+/// which route_specctra_dsn tells Freerouting to ignore; the manifest names
+/// it. Routing only some nets is the same selection the other way round.
+#[test]
+fn unrouted_nets_move_to_an_ignored_class_and_are_named_in_the_manifest() {
+    let source = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+    let mut snapshot = prepare_export(Path::new("board.kicad_pcb"), source, &rules()).unwrap();
+    let except = ["GND".to_string()].into_iter().collect();
+    snapshot.select_routed_nets(None, Some(&except)).unwrap();
+    let export = snapshot.export_rust().unwrap();
+    assert!(!export.dsn.contains("(net GND)"), "{}", export.dsn);
+    let class = |name: &str| {
+        let start = export.dsn.find(&format!("(class {name}")).unwrap();
+        export.dsn[start..start + 60].to_string()
+    };
+    assert!(
+        class("copperpour_unrouted_0001").contains("GND"),
+        "{}",
+        export.dsn
+    );
+    assert!(
+        class("copperpour_class_0001").contains("VCC"),
+        "{}",
+        export.dsn
+    );
+    assert!(
+        !class("copperpour_class_0001").contains("GND"),
+        "{}",
+        export.dsn
+    );
+    let manifest: serde_json::Value = serde_json::from_str(&export.manifest).unwrap();
+    assert_eq!(manifest["schema_version"], MANIFEST_SCHEMA_VERSION);
+    assert_eq!(manifest["unrouted_nets"], serde_json::json!(["GND"]));
+    let gnd = manifest["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|net| net["name"] == "GND")
+        .unwrap();
+    assert_eq!(gnd["pins"].as_array().unwrap().len(), 2);
+    assert_eq!(gnd["class_name"], "copperpour_unrouted_0001");
+
+    let mut only_vcc = prepare_export(Path::new("board.kicad_pcb"), source, &rules()).unwrap();
+    let only = ["VCC".to_string()].into_iter().collect();
+    only_vcc.select_routed_nets(Some(&only), None).unwrap();
+    assert_eq!(only_vcc.export_rust().unwrap().dsn, export.dsn);
+
+    // Without a selection, nothing changes and the manifest omits the list.
+    let plain = export_dsn(Path::new("board.kicad_pcb"), source, &rules()).unwrap();
+    let plain_manifest: serde_json::Value = serde_json::from_str(&plain.manifest).unwrap();
+    assert!(plain_manifest.get("unrouted_nets").is_none());
+}
+
+/// A selection naming a net no pad is on, or leaving nothing to route, is
+/// refused.
+#[test]
+fn a_net_selection_naming_no_pad_or_leaving_nothing_is_refused() {
+    let source = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+    let mut snapshot = prepare_export(Path::new("board.kicad_pcb"), source, &rules()).unwrap();
+    let typo = ["GDN".to_string()].into_iter().collect();
+    let error = snapshot
+        .select_routed_nets(None, Some(&typo))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("no pad on the board is on net(s) 'GDN'"),
+        "{error}"
+    );
+    let everything = ["GND".to_string(), "VCC".to_string()].into_iter().collect();
+    let error = snapshot
+        .select_routed_nets(None, Some(&everything))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("leaves no net to route"), "{error}");
+}

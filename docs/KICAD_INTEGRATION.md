@@ -234,7 +234,7 @@ representable SMD and all-copper through-hole pads, routing rules, locked-routin
 inventory and zone representation. They retain main’s multilayer, both-side and
 copper-plane support. Rule areas, custom `.kicad_dru` files, nonuniform per-layer
 pad geometry and other unsupported manifest features remain refused. A native
-exporter cannot bypass those checks. Custom rules are refused because neither
+exporter cannot bypass those checks. With `nets_to_route` or `nets_not_to_route`, the Rust writer puts the other nets in `copperpour_unrouted_*` classes with their pins, planes and locked copper intact; `route_specctra_dsn` passes those classes to Freerouting's `autorouter.ignore_net_classes`, and the import refuses a session that routes one of those nets. Custom rules are refused because neither
 exporter carries them to the router, so Copperpour cannot vouch for routes
 against them.
 

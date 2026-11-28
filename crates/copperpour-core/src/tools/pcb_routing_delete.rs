@@ -87,13 +87,13 @@ fn mm(point: Option<Vector2>) -> (f64, f64) {
     (nm_to_mm(point.x_nm), nm_to_mm(point.y_nm))
 }
 
-fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+pub(super) fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
 /// Length of the circular arc through `start`, `mid` and `end`, or the
 /// chord sum when the three points are collinear.
-fn arc_length(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> f64 {
+pub(super) fn arc_length(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> f64 {
     let (ax, ay) = start;
     let (bx, by) = mid;
     let (cx, cy) = end;
@@ -123,7 +123,7 @@ fn arc_length(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> f64 {
     radius * total
 }
 
-fn round3(value: f64) -> f64 {
+pub(super) fn round3(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
 }
 
