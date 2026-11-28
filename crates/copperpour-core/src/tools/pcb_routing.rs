@@ -1096,6 +1096,7 @@ async fn handle_plan_specctra_ses_import(
                 "vias": plan.locked_via_count
             },
             "zone_refill": zone_refill(&plan.zones),
+            "nets": session_nets(&plan),
             "tracks": plan.tracks,
             "arcs": plan.arcs,
             "vias": plan.vias,
@@ -1177,6 +1178,58 @@ fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<Stri
         anyhow::bail!("KiCad returned duplicate KIIDs for created route items");
     }
     Ok(ids)
+}
+
+/// The session's new copper per net, in `delete_routing`'s shape, so a
+/// re-route can be compared with the copper it replaces.
+fn session_nets(plan: &crate::specctra_ses::SesImportPlan) -> serde_json::Value {
+    use super::pcb_routing_delete::{arc_length, distance, round3};
+    #[derive(Default)]
+    struct Net {
+        tracks: usize,
+        arcs: usize,
+        vias: usize,
+        length: BTreeMap<String, f64>,
+    }
+    let mut nets: BTreeMap<String, Net> = BTreeMap::new();
+    for track in &plan.tracks {
+        let net = nets.entry(track.net_name.clone()).or_default();
+        net.tracks += 1;
+        *net.length.entry(track.layer.clone()).or_default() +=
+            distance((track.x1_mm, track.y1_mm), (track.x2_mm, track.y2_mm));
+    }
+    for arc in &plan.arcs {
+        let net = nets.entry(arc.net_name.clone()).or_default();
+        net.arcs += 1;
+        *net.length.entry(arc.layer.clone()).or_default() += arc_length(
+            (arc.start_x_mm, arc.start_y_mm),
+            (arc.mid_x_mm, arc.mid_y_mm),
+            (arc.end_x_mm, arc.end_y_mm),
+        );
+    }
+    for via in &plan.vias {
+        nets.entry(via.net_name.clone()).or_default().vias += 1;
+    }
+    json!(nets
+        .into_iter()
+        .map(|(name, net)| {
+            let total: f64 = net.length.values().sum();
+            (
+                name,
+                json!({
+                    "track_count": net.tracks,
+                    "arc_count": net.arcs,
+                    "via_count": net.vias,
+                    "length_mm": round3(total),
+                    "length_mm_by_layer": net
+                        .length
+                        .into_iter()
+                        .map(|(layer, length)| (layer, round3(length)))
+                        .collect::<BTreeMap<_, _>>(),
+                }),
+            )
+        })
+        .collect::<BTreeMap<_, _>>())
 }
 
 async fn handle_apply_specctra_ses(

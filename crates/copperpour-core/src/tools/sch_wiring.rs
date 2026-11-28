@@ -375,6 +375,7 @@ pub fn tools() -> Vec<ToolDef> {
             "connect_to_net",
             "Connect a pin to a named net by adding a short wire stub and a net label. \
              Name the pin with reference + pin_number, or give its coordinates directly. \
+             Refuses a named pin if KiCad would read the wire or label anchor away from its tip. \
              Returns the stub_length used, text_overlaps added by the wire and label, \
              and bounds_unresolved for symbols whose bounds could not be checked. \
              The label is sheet-local: a sheet instanced N times gets N independent nets. \
@@ -2327,7 +2328,19 @@ pub(crate) fn reconcile_junctions_at(
     content: String,
     points: &[(f64, f64)],
 ) -> (String, usize, usize) {
-    if points.is_empty() {
+    reconcile_junctions(content, points, None)
+}
+
+fn reconcile_junctions(
+    content: String,
+    points: &[(f64, f64)],
+    wire_points: Option<&[(f64, f64)]>,
+) -> (String, usize, usize) {
+    use super::sch_connectivity::schematic_point;
+
+    let wire_delete = wire_points.is_some();
+    let wire_points = wire_points.unwrap_or_default();
+    if points.is_empty() && wire_points.is_empty() {
         return (content, 0, 0);
     }
     let Ok(tree) = parse_sexp(&content) else {
@@ -2375,20 +2388,30 @@ pub(crate) fn reconcile_junctions_at(
     const TOL: f64 = crate::tools::sch_connectivity::COINCIDENT_TOLERANCE;
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut to_add: Vec<(f64, f64)> = Vec::new();
-    for &(px, py) in points {
+    for &(px, py) in points.iter().chain(wire_points) {
         if idx.on_bus(px, py) {
             continue;
         }
         let here: Vec<&Dot> = existing
             .iter()
-            .filter(|d| copperpour_sexp::geometry::points_coincident(px, py, d.at.0, d.at.1, TOL))
+            .filter(|d| {
+                if wire_delete {
+                    schematic_point(d.at.0, d.at.1) == schematic_point(px, py)
+                } else {
+                    copperpour_sexp::geometry::points_coincident(px, py, d.at.0, d.at.1, TOL)
+                }
+            })
             .collect();
         // eeschema joins a wire passing mid-span to the others at the point
         // only through a dot there, or a label over two or more wires, so
         // this pass neither adds nor removes one.
         let dot_joins_wires = idx.wires_at(px, py) >= 2 && idx.on_wire_interior(px, py);
         if here.is_empty() {
-            if idx.has_pin(px, py)
+            // Removing a wire cannot justify a new connection. In a mixed
+            // delete, a nearby surviving pin could make a bare crossing
+            // look like a junction to the tolerant exit count.
+            if !wire_delete
+                && idx.has_pin(px, py)
                 && idx.needs_junction(px, py)
                 && !dot_joins_wires
                 && !idx.has_no_connect(px, py)
@@ -2402,7 +2425,11 @@ pub(crate) fn reconcile_junctions_at(
                 idx.wires_at(px, py) > 0
             };
             if !keep {
-                ranges.extend(here.iter().map(|d| d.range));
+                ranges.extend(here.iter().filter_map(|d| {
+                    // Use the same safety check for both sets of touched dots.
+                    let protected = wire_delete && idx.keep_touched_dot(d.at.0, d.at.1, pins_known);
+                    (!protected).then_some(d.range)
+                }));
             }
         }
     }
@@ -2440,12 +2467,23 @@ pub(crate) fn reconcile_junctions_at(
 ///
 /// Deleting a wire used to leave its dots behind, so relocating a block — delete
 /// its wires, re-add them elsewhere — stranded junctions at the old coordinates.
-/// Each dot a removed wire ran through is judged again by
-/// [`reconcile_junctions_at`], the rule a component move is judged by, so a T
-/// whose branch is deleted loses its dot at the corner left (#136). Junctions
-/// no removed wire touched are left alone.
-pub(crate) fn prune_orphaned_junctions(content: String, removed: &[Wire]) -> (String, usize) {
-    const TOL: f64 = 0.01;
+/// Recheck each dot a removed wire touched against the remaining exits. A T
+/// whose branch is deleted loses its dot at the corner left (#136). A wire
+/// deletion leaves dots on unclassified diagonal spans alone.
+fn prune_orphaned_junctions(content: String, removed: &[Wire]) -> (String, usize) {
+    let (content, _, pruned) = reconcile_junctions_after_wire_deletions(content, removed, &[]);
+    (content, pruned)
+}
+
+/// Reconcile removed-wire dots and vacated pin positions in one pass over the
+/// post-deletion sheet, so the pin pass cannot discard a protected wire dot.
+pub(crate) fn reconcile_junctions_after_wire_deletions(
+    content: String,
+    removed: &[Wire],
+    affected_pins: &[(f64, f64)],
+) -> (String, usize, usize) {
+    use super::sch_connectivity::{schematic_point, schematic_point_on_wire};
+
     // The dots the removed wires ran through. Most deletions find none, and
     // the reconcile's document parse is only for those.
     let mut points: Vec<(f64, f64)> = Vec::new();
@@ -2459,15 +2497,20 @@ pub(crate) fn prune_orphaned_junctions(content: String, removed: &[Wire]) -> (St
         let Some((jx, jy, _)) = parse_at(&node) else {
             continue;
         };
+        let p = schematic_point(jx, jy);
         if removed.iter().any(|w| {
-            copperpour_sexp::geometry::point_on_segment(jx, jy, w.x1, w.y1, w.x2, w.y2, TOL)
+            let a = schematic_point(w.x1, w.y1);
+            let b = schematic_point(w.x2, w.y2);
+            if a.0 == b.0 || a.1 == b.1 {
+                schematic_point_on_wire((jx, jy), w)
+            } else {
+                p == a || p == b
+            }
         }) {
             points.push((jx, jy));
         }
     }
-    // Every point carries a dot, so the reconcile only prunes.
-    let (content, _, pruned) = reconcile_junctions_at(content, &points);
-    (content, pruned)
+    reconcile_junctions(content, affected_pins, Some(&points))
 }
 
 async fn handle_batch_delete_wire(
@@ -5713,6 +5756,17 @@ async fn handle_batch_add_junction(
     })))
 }
 
+pub(super) fn check_net_label_pin(reference: &str, pin: &NamedPin) -> Result<(), String> {
+    // With a stub the wire starts here; without one the label is drawn here.
+    if saved_wire_point(pin.endpoint()) != schematic_pin_endpoint(&pin.pin, pin.t) {
+        return Err(format!(
+            "{reference}.{}: KiCad would read the wire or label anchor away from the pin tip",
+            pin.pin.number
+        ));
+    }
+    Ok(())
+}
+
 async fn handle_connect_to_net(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -5737,8 +5791,8 @@ async fn handle_connect_to_net(
 
     let (source, tree) = read_schematic(&sch_path)?;
 
-    // Name the pin, or give its coordinates. Naming it cannot miss the
-    // endpoint, and the error says which pin was wrong.
+    // Name the pin, or give its coordinates. A named anchor must match where
+    // KiCad reads the pin, not just where the planner would draw it.
     let unpaired = |missing: &str| {
         invalid_field(
             missing,
@@ -5750,6 +5804,16 @@ async fn handle_connect_to_net(
         (Some(reference), Some(pin_number)) => {
             match PlacedPins::new(&tree).resolve(reference, pin_number) {
                 Ok(pin) => {
+                    if let Err(reason) = check_net_label_pin(reference, &pin) {
+                        let message = format!("connect_to_net did not place a label: {reason}");
+                        return Ok(CallToolResult::error_kind(
+                            ToolErrorKind::PlanBlocked {
+                                operation: "connect_to_net".into(),
+                                reasons: vec![reason],
+                            },
+                            message,
+                        ));
+                    }
                     let (x, y) = pin.endpoint();
                     (x, y, Some(pin.outward()))
                 }
@@ -10166,6 +10230,181 @@ mod coincident_route_tests {
         }
     }
 
+    const MISSED_NET_ANCHOR: &str =
+        "R1.2: KiCad would read the wire or label anchor away from the pin tip";
+
+    fn fractional_net_anchor_sheet(angle: &str) -> String {
+        let position = "\n\t\t(at 59.69 50.8 90)";
+        assert_eq!(SHEET.matches(position).count(), 1);
+        SHEET.replacen(position, &format!("\n\t\t(at 59.69 50.8 {angle})"), 1)
+    }
+
+    #[tokio::test]
+    async fn connect_to_net_refuses_a_missed_net_anchor() {
+        let source = fractional_net_anchor_sheet("90.5");
+        let (handler, _dir, path) = setup(&source).await;
+        let tool = "connect_to_net";
+        let args = json!({"reference": "R1", "pin_number": "2", "net": "PROBE"});
+        let result = serve(&handler, tool, &path, args.clone()).await;
+        assert_blocked(&result, tool, MISSED_NET_ANCHOR);
+        assert_eq!(
+            result["message"],
+            format!("connect_to_net did not place a label: {MISSED_NET_ANCHOR}"),
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+
+        let (handler, _dir, path) = setup(SHEET).await;
+        let result = serve(&handler, tool, &path, args).await;
+        assert_eq!(result["connected"], "PROBE", "{result}");
+        assert_added_wire(&path, (63.5, 50.8), (66.04, 50.8));
+    }
+
+    #[tokio::test]
+    async fn batch_connect_to_net_refuses_a_missed_net_anchor() {
+        let source = fractional_net_anchor_sheet("90.5");
+        let (handler, _dir, path) = setup(&source).await;
+        let tool = "batch_connect_to_net";
+        let args = json!({"pins": [{"reference": "R1", "pin_number": "2"}], "net": "PROBE"});
+        let result = serve(&handler, tool, &path, args).await;
+        assert_blocked(&result, tool, MISSED_NET_ANCHOR);
+        assert_eq!(result["added_count"], 0, "{result}");
+        assert_eq!(result["errors"], json!([MISSED_NET_ANCHOR]), "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn batch_connect_to_net_keeps_good_stubs_next_to_a_missed_net_anchor() {
+        let source = fractional_net_anchor_sheet("90.5");
+        let (handler, _dir, path) = setup(&source).await;
+        let result = serve(
+            &handler,
+            "batch_connect_to_net",
+            &path,
+            json!({"pins": [{"reference": "R1", "pin_number": "2"},
+                            {"reference": "R20", "pin_number": "2"}],
+                   "net": "PROBE", "direction": "right", "stub_length": 2.54}),
+        )
+        .await;
+        assert_eq!(result["is_error"], false, "{result}");
+        assert!(result.get("error").is_none(), "{result}");
+        assert_eq!(result["added_count"], 1, "{result}");
+        assert_eq!(result["errors"], json!([MISSED_NET_ANCHOR]), "{result}");
+        assert_eq!(result["added"][0]["reference"], "R20", "{result}");
+        assert_added_wire(&path, (63.5, 143.51), (66.04, 143.51));
+        let tree = parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let anchors: Vec<_> = copperpour_sexp::schematic::extract_labels(&tree)
+            .into_iter()
+            .filter(|label| label.net == "PROBE")
+            .map(|label| (label.x, label.y))
+            .collect();
+        assert_eq!(anchors, [(66.04, 143.51)]);
+    }
+
+    #[tokio::test]
+    async fn a_missed_net_anchor_does_not_allow_a_join_to_its_wire() {
+        // R1.2 is at (63.5, 50.8) in KiCad. The raw fractional tip falls
+        // just above it, on the wire leading to OTHER.
+        let (handler, _dir, path) = setup(&fractional_net_anchor_sheet("90.05")).await;
+        for (tool, args) in [
+            (
+                "move_schematic_component",
+                json!({"reference": "R20", "x": 67.31, "y": 46.99}),
+            ),
+            (
+                "add_wire",
+                json!({"x1": 63.5, "y1": 50.8, "x2": 63.5, "y2": 48.26}),
+            ),
+            (
+                "add_schematic_net_label",
+                json!({"net": "OTHER", "x": 63.5, "y": 48.26}),
+            ),
+        ] {
+            let result = serve(&handler, tool, &path, args).await;
+            assert_eq!(result["is_error"], false, "{tool}: {result}");
+        }
+        let before = std::fs::read(&path).unwrap();
+        let result = serve(
+            &handler,
+            "batch_connect_to_net",
+            &path,
+            json!({"pins": [{"reference": "R1", "pin_number": "2"},
+                            {"reference": "R20", "pin_number": "2"}],
+                   "net": "PROBE", "direction": "left", "stub_length": 3.81}),
+        )
+        .await;
+        assert_eq!(result["is_error"], true, "{result}");
+        assert_eq!(result["added_count"], 0, "{result}");
+        assert_eq!(
+            result["errors"],
+            json!([MISSED_NET_ANCHOR,
+                   "R20.2: the left stub would join R1 pin 2 at (63.5, 50.8) on net OTHER, label OTHER at (63.5, 48.26) on net OTHER"]),
+            "{result}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn retry_places_a_label_when_the_legacy_label_misses_the_pin() {
+        let (handler, _dir, path) = setup(SHEET).await;
+        // Keep the old label at the 90.05-degree tip, but the symbol is now at 90.
+        let result = serve(
+            &handler,
+            "connect_to_net",
+            &path,
+            json!({"pin_x": 63.499999, "pin_y": 50.796675, "net": "PROBE", "stub_length": 0}),
+        )
+        .await;
+        assert_eq!(result["is_error"], false, "{result}");
+        let request = json!({"pins": [{"reference": "R1", "pin_number": "2"}], "net": "PROBE"});
+        let result = serve(&handler, "batch_connect_to_net", &path, request.clone()).await;
+        assert_eq!(result["is_error"], false, "{result}");
+        assert!(result["added"][0].get("deduplicated").is_none(), "{result}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let mut anchors: Vec<_> =
+            copperpour_sexp::schematic::extract_labels(&parse_sexp(&saved).unwrap())
+                .into_iter()
+                .filter(|label| label.net == "PROBE")
+                .map(|label| (label.x, label.y))
+                .collect();
+        anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(anchors, [(63.499999, 50.796675), (63.5, 50.8)]);
+
+        let result = serve(&handler, "batch_connect_to_net", &path, request).await;
+        assert_eq!(result["added"][0]["deduplicated"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn retry_places_a_wire_when_the_legacy_stub_misses_the_pin() {
+        let (handler, _dir, path) = setup(SHEET).await;
+        let result = serve(
+            &handler,
+            "connect_to_net",
+            &path,
+            json!({"pin_x": 63.499999, "pin_y": 50.796675, "net": "PROBE",
+                   "direction": "right", "stub_length": 2.54}),
+        )
+        .await;
+        assert_eq!(result["is_error"], false, "{result}");
+        let before = extract_wires(&parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap());
+        let args = json!({"pins": [{"reference": "R1", "pin_number": "2"}], "net": "PROBE",
+                          "direction": "right", "stub_length": 2.54});
+        let result = serve(&handler, "batch_connect_to_net", &path, args.clone()).await;
+        assert_eq!(result["is_error"], false, "{result}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let after = extract_wires(&parse_sexp(&saved).unwrap());
+        let new: Vec<_> = after
+            .iter()
+            .filter(|wire| !before.iter().any(|old| old.uuid == wire.uuid))
+            .map(|wire| ((wire.x1, wire.y1), (wire.x2, wire.y2)))
+            .collect();
+        assert_eq!(new, [((63.5, 50.8), (66.04, 50.8))], "{result}");
+
+        let result = serve(&handler, "batch_connect_to_net", &path, args).await;
+        assert_eq!(result["added"][0]["deduplicated"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+
     #[tokio::test]
     async fn connect_pins_refuses_a_nonzero_wire_that_would_miss_a_pin() {
         let source = SHEET
@@ -11435,8 +11674,8 @@ mod wire_end_junction_tests {
         }
     }
 
-    // #136: a move and a wire delete judge the dot at each point they touch
-    // by the same count.
+    // #136: a move and a wire delete use the same exit count. Wire deletion
+    // also preserves a touched dot where that count omits a diagonal span.
 
     async fn served() -> crate::mcp::handler::McpHandler {
         crate::mcp::handler::McpHandler::new(ServerConfig {
@@ -11562,27 +11801,77 @@ mod wire_end_junction_tests {
         assert_dots("the corner left", &file(&path), &[]);
     }
 
-    const DELETE_TEE: [Segment; 3] = [((101.6, 101.6), T), (T, (127.0, 101.6)), (T, (114.3, 88.9))];
+    // The saved geometry and case names are documented beside the fixture.
+    const CROSS: (f64, f64) = (114.3, 50.8);
+    const CROSS_ARMS: [Segment; 4] = [
+        ((101.6, 50.8), CROSS),
+        (CROSS, (127.0, 50.8)),
+        (CROSS, (114.3, 43.18)),
+        ((114.3, 58.42), CROSS),
+    ];
+    const DIAGONAL_TEE: (f64, f64) = (38.1, 50.8);
+    const DIAGONAL_BRANCH: Segment = (DIAGONAL_TEE, (45.72, 43.18));
+    const MIXED_BRANCH: Segment = (T, (127.0, 101.6));
+    const DIAGONAL_RAIL: Segment = ((76.2, 105.41), PIN_1);
+    const VACATED_DOT: (f64, f64) = (88.905, 104.136);
+
+    fn dotted_sheet() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire_delete_dots_kicad10.kicad_sch");
+        std::fs::write(
+            &path,
+            include_bytes!("../../tests/fixtures/wire_delete_dots_kicad10.kicad_sch"),
+        )
+        .unwrap();
+        (dir, path)
+    }
+
+    fn wire_uuid(wires: &[Wire], (a, b): Segment) -> &str {
+        wires
+            .iter()
+            .find(|w| [(w.x1, w.y1), (w.x2, w.y2)] == [a, b])
+            .expect("selected segment exists in the fixture")
+            .uuid
+            .as_deref()
+            .unwrap()
+    }
+
+    fn assert_deleted_dots(
+        before: &copperpour_sexp::SexpNode,
+        after: &copperpour_sexp::SexpNode,
+        pruned: &[(f64, f64)],
+    ) -> Vec<String> {
+        let (removed, survivors): (Vec<_>, Vec<_>) =
+            before.find_all("junction").into_iter().partition(|dot| {
+                let (x, y, _) = parse_at(dot).unwrap();
+                pruned.contains(&(x, y))
+            });
+        assert_eq!(removed.len(), pruned.len(), "fixture has each expected dot");
+        assert_eq!(
+            after.find_all("junction"),
+            survivors,
+            "saved surviving dots"
+        );
+        let mut removed_ids: Vec<_> = removed
+            .into_iter()
+            .map(|dot| dot.find_str("uuid").unwrap().to_owned())
+            .collect();
+        removed_ids.sort_unstable();
+        removed_ids
+    }
 
     async fn compare_batch_wire_deletes(
         handler: &crate::mcp::handler::McpHandler,
         path: &std::path::Path,
         removed: &[Segment],
-        expected_dots: &[(f64, f64)],
+        pruned_dots: &[(f64, f64)],
     ) -> (tempfile::TempDir, std::path::PathBuf) {
-        let (dir, dedicated_path) = sheet();
-        std::fs::copy(path, &dedicated_path).unwrap();
+        let (dir, dedicated_path) = dotted_sheet();
         let before = parse_sexp(&file(path)).unwrap();
         let wires = extract_wires(&before);
         let uuids = removed
             .iter()
-            .map(|&(a, b)| {
-                let wire = wires
-                    .iter()
-                    .find(|w| [(w.x1, w.y1), (w.x2, w.y2)] == [a, b])
-                    .expect("selected segment exists on disk");
-                wire.uuid.clone().unwrap()
-            })
+            .map(|&segment| wire_uuid(&wires, segment))
             .collect::<Vec<_>>();
         let mut results = Vec::new();
         for (tool, target) in [
@@ -11592,19 +11881,22 @@ mod wire_end_junction_tests {
             let text = call(handler, tool, target, json!({ "uuids": uuids })).await;
             let result: serde_json::Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result["errors"], json!([]), "{tool}: {result}");
-            let saved = file(target);
-            assert_dots(tool, &saved, expected_dots);
-            let after = parse_sexp(&saved).unwrap();
+            let after = parse_sexp(&file(target)).unwrap();
+            let pruned = assert_deleted_dots(&before, &after, pruned_dots);
             let surviving_wires = extract_wires(&after);
             assert_eq!(
                 result["junctions_pruned_count"],
-                before.find_all("junction").len() - expected_dots.len(),
+                pruned.len(),
                 "{tool}: {result}"
             );
+            if tool == "batch_delete" {
+                assert_eq!(result["junctions_pruned_uuids"], json!(pruned), "{tool}");
+                assert_eq!(result["deleted_item_uuids"], json!(uuids), "{tool}");
+            }
             assert_eq!(surviving_wires.len(), wires.len() - uuids.len(), "{tool}");
             assert!(surviving_wires
                 .iter()
-                .all(|w| !uuids.contains(w.uuid.as_ref().unwrap())));
+                .all(|w| !uuids.contains(&w.uuid.as_deref().unwrap())));
             results.push(after);
         }
         assert_eq!(results[0], results[1], "the tools must save the same items");
@@ -11612,86 +11904,199 @@ mod wire_end_junction_tests {
     }
 
     #[tokio::test]
-    async fn batch_delete_prunes_a_tees_branch_dot_like_wire_delete() {
+    async fn batch_delete_prunes_a_dot_when_two_cross_arms_go() {
         let handler = served().await;
-        let (_dir, path) = sheet();
-        draw(&handler, &path, &DELETE_TEE).await;
-        assert_dots("before deletion", &file(&path), &[T]);
-        compare_batch_wire_deletes(&handler, &path, &DELETE_TEE[2..], &[]).await;
+        let (_dir, path) = dotted_sheet();
+        compare_batch_wire_deletes(&handler, &path, &CROSS_ARMS[2..], &[CROSS]).await;
+    }
+
+    #[tokio::test]
+    async fn wire_delete_prunes_the_dot_at_either_end_of_a_diagonal_branch() {
+        let handler = served().await;
+        for (branch, dot) in [
+            (DIAGONAL_BRANCH, DIAGONAL_TEE),
+            (((71.12, 43.18), (63.5, 50.8)), (63.5, 50.8)),
+        ] {
+            let (_dir, path) = dotted_sheet();
+            let (_single_dir, single) = dotted_sheet();
+            compare_batch_wire_deletes(&handler, &path, &[branch], &[dot]).await;
+
+            let deleted = call(
+                &handler,
+                "delete_schematic_wire",
+                &single,
+                wire_json(branch),
+            )
+            .await;
+            assert_eq!(deleted, "Wire deleted. Removed 1 orphaned junction(s).");
+            assert_eq!(
+                parse_sexp(&file(&single)).unwrap(),
+                parse_sexp(&file(&path)).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wire_delete_leaves_a_nearby_dot_off_the_removed_wire() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        compare_batch_wire_deletes(
+            &handler,
+            &path,
+            &[CROSS_ARMS[2], CROSS_ARMS[3], DIAGONAL_BRANCH],
+            &[CROSS, DIAGONAL_TEE],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn wire_delete_keeps_a_dot_on_a_surviving_diagonal_interior() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        compare_batch_wire_deletes(&handler, &path, &[MIXED_BRANCH], &[]).await;
+        assert_pin_net(&handler, &path, "R1", "1", "DIAG").await;
+    }
+
+    #[tokio::test]
+    async fn wire_delete_keeps_a_dot_just_inside_a_surviving_orthogonal_wire() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        let wire_branch = ((38.1, 76.2), (48.26, 66.04));
+        let pin_branch = ((63.5, 88.9), (53.34, 78.74));
+        compare_batch_wire_deletes(&handler, &path, &[wire_branch, pin_branch], &[]).await;
+        assert_pin_net(&handler, &path, "U3", "2", "CLOSE_PINS").await;
+    }
+
+    async fn assert_pin_net(
+        handler: &crate::mcp::handler::McpHandler,
+        path: &std::path::Path,
+        reference: &str,
+        pin_number: &str,
+        net: &str,
+    ) {
+        let text = call(
+            handler,
+            "get_pin_net_name",
+            path,
+            json!({ "reference": reference, "pin_number": pin_number }),
+        )
+        .await;
+        let pin: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(pin["net"], net, "{pin}");
+    }
+
+    async fn delete_symbol_and_wire(
+        handler: &crate::mcp::handler::McpHandler,
+        path: &std::path::Path,
+        reference: &str,
+        segment: Segment,
+        pruned_dots: &[(f64, f64)],
+    ) {
+        let before = parse_sexp(&file(path)).unwrap();
+        let wires = extract_wires(&before);
+        let wire = wire_uuid(&wires, segment);
+        let result = call(
+            handler,
+            "batch_delete",
+            path,
+            json!({ "references": [reference], "uuids": [wire] }),
+        )
+        .await;
+        let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["errors"], json!([]), "{result}");
+        assert_eq!(result["deleted_count"], 2, "{result}");
+        assert_eq!(result["deleted_item_uuids"], json!([wire]), "{result}");
+        let after = parse_sexp(&file(path)).unwrap();
+        let actual = assert_deleted_dots(&before, &after, pruned_dots);
+        assert_eq!(result["junctions_pruned_uuids"], json!(actual), "{result}");
+        assert_eq!(result["junctions_pruned_count"], actual.len(), "{result}");
+        assert_eq!(result["junctions_added_count"], 0, "{result}");
+        assert_eq!(result["junctions_added_uuids"], json!([]), "{result}");
+        assert!(!extract_wires(&after)
+            .iter()
+            .any(|w| w.uuid.as_deref() == Some(wire)));
+        assert!(!extract_symbol_instances(&after)
+            .iter()
+            .any(|i| i.reference == reference));
+    }
+
+    #[tokio::test]
+    async fn mixed_delete_keeps_a_dot_on_a_surviving_diagonal_interior() {
+        let handler = served().await;
+        // A wire candidate and a pin-only candidate both need protection.
+        for segment in [MIXED_BRANCH, CROSS_ARMS[2]] {
+            let (_dir, path) = dotted_sheet();
+            delete_symbol_and_wire(&handler, &path, "U1", segment, &[]).await;
+            assert_pin_net(&handler, &path, "R1", "1", "DIAG").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_delete_prunes_at_the_vacated_pin_but_not_the_nearby_dot() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        let removed = ((88.905, 96.511), (93.985, 96.511));
+        assert_pin_net(&handler, &path, "U3", "3", "NEAR_BRANCH").await;
+        delete_symbol_and_wire(&handler, &path, "U2", removed, &[VACATED_DOT]).await;
+        assert_pin_net(&handler, &path, "U3", "3", "NEAR_BRANCH").await;
+    }
+
+    #[tokio::test]
+    async fn mixed_delete_does_not_join_an_unmarked_crossing() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        let check_separate = || async {
+            let mut ids = Vec::new();
+            for net in ["CROSS_H", "CROSS_V"] {
+                let text = call(
+                    &handler,
+                    "get_net_connectivity",
+                    &path,
+                    json!({ "net": net }),
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(result["wires"].as_array().unwrap().len(), 1, "{result}");
+                ids.push(result["wires"][0]["uuid"].as_str().unwrap().to_owned());
+            }
+            assert_ne!(ids[0], ids[1]);
+            ids
+        };
+        let before = check_separate().await;
+        delete_symbol_and_wire(&handler, &path, "U4", CROSS_ARMS[2], &[]).await;
+        assert_eq!(check_separate().await, before);
+    }
+
+    #[tokio::test]
+    async fn batch_delete_prunes_a_dot_inside_a_removed_rail() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        let rail = ((81.28, 50.8), (96.52, 50.8));
+        compare_batch_wire_deletes(&handler, &path, &[rail], &[(88.9, 50.8)]).await;
+    }
+
+    #[tokio::test]
+    async fn wire_delete_does_not_prune_dots_inside_a_removed_diagonal() {
+        let handler = served().await;
+        let (_dir, path) = dotted_sheet();
+        compare_batch_wire_deletes(&handler, &path, &[DIAGONAL_RAIL], &[]).await;
     }
 
     #[tokio::test]
     async fn batch_delete_prunes_a_dot_when_all_its_wires_go() {
         let handler = served().await;
-        let (_dir, path) = sheet();
-        let mut cross = DELETE_TEE.to_vec();
-        cross.push(((114.3, 114.3), T));
-        draw(&handler, &path, &cross).await;
-        assert_dots("before deletion", &file(&path), &[T]);
-        compare_batch_wire_deletes(&handler, &path, &cross, &[]).await;
+        let (_dir, path) = dotted_sheet();
+        compare_batch_wire_deletes(&handler, &path, &CROSS_ARMS, &[CROSS]).await;
     }
 
     #[tokio::test]
     async fn batch_delete_keeps_needed_and_untouched_dots() {
         let handler = served().await;
-        let (_dir, path) = sheet();
-        let cross = (137.16, 97.79);
-        let left = (132.08, 97.79);
-        let arm = (cross, (137.16, 106.68));
-        let untouched = (114.3, 127.0);
-        let untouched_end = (101.6, 127.0);
-        draw(&handler, &path, &DELETE_TEE).await;
-        draw(
-            &handler,
-            &path,
-            &[
-                (left, cross),
-                (cross, PIN_1),
-                (cross, (137.16, 88.9)),
-                arm,
-                (untouched_end, untouched),
-                (untouched, (127.0, 127.0)),
-                (untouched, (114.3, 119.38)),
-            ],
-        )
-        .await;
-        // An unrelated dot that a whole-sheet prune would incorrectly remove.
-        call(
-            &handler,
-            "add_junction",
-            &path,
-            json!({ "x": untouched_end.0, "y": untouched_end.1 }),
-        )
-        .await;
-        call(
-            &handler,
-            "add_schematic_net_label",
-            &path,
-            json!({ "net": "CROSS", "x": left.0, "y": left.1 }),
-        )
-        .await;
-        assert_dots(
-            "before deletion",
-            &file(&path),
-            &[T, cross, untouched, untouched_end],
-        );
-        let (_peer_dir, peer) = compare_batch_wire_deletes(
-            &handler,
-            &path,
-            &[DELETE_TEE[2], arm],
-            &[cross, untouched, untouched_end],
-        )
-        .await;
+        let (_dir, path) = dotted_sheet();
+        let (_peer_dir, peer) =
+            compare_batch_wire_deletes(&handler, &path, &[CROSS_ARMS[3], MIXED_BRANCH], &[]).await;
         for target in [&path, &peer] {
-            let text = call(
-                &handler,
-                "get_pin_net_name",
-                target,
-                json!({ "reference": "R1", "pin_number": "1" }),
-            )
-            .await;
-            let pin: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(pin["net"], "CROSS", "{pin}");
+            assert_pin_net(&handler, target, "R1", "1", "DIAG").await;
         }
     }
 

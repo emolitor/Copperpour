@@ -88,6 +88,9 @@ struct Manifest {
     /// Required with rule areas, from schema 5 (#81).
     #[serde(default)]
     rule_areas: Vec<crate::specctra::ManifestRuleArea>,
+    /// Nets the export left out of routing; from schema 6.
+    #[serde(default)]
+    unrouted_nets: Vec<String>,
     /// The project's custom rules the export accepted because routing cannot
     /// break them, and the rules file's hash; from schema 6.
     #[serde(default)]
@@ -525,6 +528,19 @@ fn validate_manifest_relations(manifest: &Manifest) -> Result<()> {
     if net_names.len() != manifest.nets.len() || net_names.contains("") {
         bail!("manifest contains an empty or duplicate net name");
     }
+    // Schemas before 6 routed every net; from 6 an unrouted net must be one of
+    // the manifest's, named once.
+    let unrouted = manifest
+        .unrouted_nets
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    if (manifest.schema_version < 6 && !unrouted.is_empty())
+        || unrouted.len() != manifest.unrouted_nets.len()
+        || !unrouted.is_subset(&net_names)
+    {
+        bail!("manifest unrouted-net list is invalid");
+    }
     let padstack_names = manifest
         .padstacks
         .iter()
@@ -812,6 +828,9 @@ fn parse_network(
         let net_name = atom(net_node, 1, "network_out net name")?;
         if !nets.contains(net_name) {
             bail!("SES route refers to unknown net '{net_name}'");
+        }
+        if manifest.unrouted_nets.iter().any(|net| net == net_name) {
+            bail!("SES routes net '{net_name}', which the export left out of routing");
         }
         for wire in net_node.find_all("wire") {
             require_direct_shape(wire, 0, &["path", "qarc"])?;
@@ -1773,6 +1792,52 @@ mod tests {
         assert!(check(&board, &unsupported_schema).contains(&format!(
             "unsupported Specctra manifest schema {future_schema}"
         )));
+    }
+
+    /// The two-resistor board exported with `except` left out of routing.
+    fn unrouted_fixture(except: &str) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+        let source = include_str!("../tests/fixtures/specctra_two_resistors.kicad_pcb").to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("board.kicad_pcb");
+        std::fs::write(&board, &source).unwrap();
+        let mut snapshot = crate::specctra::prepare_export(&board, &source, &rules()).unwrap();
+        let except = [except.to_string()].into_iter().collect();
+        snapshot.select_routed_nets(None, Some(&except)).unwrap();
+        let export = snapshot.export_rust().unwrap();
+        (dir, board, source, export.manifest)
+    }
+
+    /// A session that routes only nets the export routed plans; one that routes
+    /// a net the export left out is refused, as is a malformed unrouted list.
+    #[test]
+    fn a_session_routing_an_unrouted_net_is_refused() {
+        let (_dir, board, source, manifest) = unrouted_fixture("VCC");
+        let plan = parse_import_plan(&board, &source, &manifest, sample_ses()).unwrap();
+        assert_eq!(plan.tracks.len(), 2);
+
+        let (_dir, board, source, manifest) = unrouted_fixture("GND");
+        let error = parse_import_plan(&board, &source, &manifest, sample_ses()).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("SES routes net 'GND', which the export left out of routing"),
+            "{error:#}"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        for edit in [
+            |m: &mut serde_json::Value| m["schema_version"] = 5.into(),
+            |m: &mut serde_json::Value| m["unrouted_nets"] = serde_json::json!(["NOPE"]),
+            |m: &mut serde_json::Value| m["unrouted_nets"] = serde_json::json!(["GND", "GND"]),
+        ] {
+            let mut edited = parsed.clone();
+            edit(&mut edited);
+            let edited: Manifest = serde_json::from_value(edited).unwrap();
+            let error = validate_manifest(&board, &source, &edited).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("unrouted-net list is invalid"),
+                "{error:#}"
+            );
+        }
     }
 
     #[test]

@@ -342,7 +342,10 @@ pub fn tools() -> Vec<ToolDef> {
              `fill_only`, listed in `rule_areas_not_exported` and not written to the DSN; refill \
              and DRC enforce it after apply. A full keep-out that KiCad's native exporter writes for \
              such an area is removed and counted in `native_keepouts_dropped`. Locked \
-             straight tracks and through vias are preserved. The default 'disable' uses only the \
+             straight tracks and through vias are preserved. `nets_to_route` or \
+             `nets_not_to_route` (Rust writer only) puts the other nets, pins, planes and locked \
+             copper intact, in `copperpour_unrouted_*` classes that route_specctra_dsn tells \
+             Freerouting to ignore; the manifest lists them as `unrouted_nets`. The default 'disable' uses only the \
              Rust writer, requiring one closed Edge.Cuts loop of lines/circular arcs (flattened \
              within board max_error). On KiCad 10, 'prefer'/'require' first try the \
              authenticated ActionPlugin native exporter and validate its identities against the \
@@ -370,6 +373,14 @@ pub fn tools() -> Vec<ToolDef> {
                         "enum": ["prefer", "require", "disable"],
                         "default": "disable",
                         "description": "KiCad 10 native-export policy after shared import-safety checks: default 'disable' uses Rust only; 'prefer' tries the authenticated native bridge first, then Rust if native is unavailable/invalid; 'require' tries native and never falls back. Rust-only outline geometry limits apply only when Rust is used."
+                    },
+                    "nets_to_route": {
+                        "type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
+                        "description": "Route only these nets. Every other net stays in the DSN with its pins, planes and locked copper, in a copperpour_unrouted_* class that route_specctra_dsn tells Freerouting to ignore. Rust writer only."
+                    },
+                    "nets_not_to_route": {
+                        "type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
+                        "description": "Route every net except these, for example GND when the copper pours already connect it. Rust writer only."
                     }
                 },
                 "required": ["board", "output"]
@@ -1132,6 +1143,49 @@ async fn handle_export_specctra_dsn(
         Ok(mode) => mode,
         Err(refusal) => return Ok(refusal),
     };
+    let net_list =
+        |field: &str| -> Result<Option<std::collections::BTreeSet<String>>, CallToolResult> {
+            let Some(value) = args.get(field) else {
+                return Ok(None);
+            };
+            let items = value
+                .as_array()
+                .filter(|items| !items.is_empty())
+                .ok_or_else(|| {
+                    invalid_export_argument(field, "must be a nonempty array of net names")
+                })?;
+            let mut nets = std::collections::BTreeSet::new();
+            for item in items {
+                let net = item.as_str().filter(|net| !net.is_empty()).ok_or_else(|| {
+                    invalid_export_argument(field, "must hold nonempty net names")
+                })?;
+                if !nets.insert(net.to_string()) {
+                    return Err(invalid_export_argument(
+                        field,
+                        format!("repeats net '{net}'"),
+                    ));
+                }
+            }
+            Ok(Some(nets))
+        };
+    let (nets_to_route, nets_not_to_route) =
+        match (net_list("nets_to_route"), net_list("nets_not_to_route")) {
+            (Ok(only), Ok(except)) => (only, except),
+            (Err(refusal), _) | (_, Err(refusal)) => return Ok(refusal),
+        };
+    if nets_to_route.is_some() && nets_not_to_route.is_some() {
+        return Ok(invalid_export_argument(
+            "nets_to_route",
+            "give nets_to_route or nets_not_to_route, not both",
+        ));
+    }
+    let selects_nets = nets_to_route.is_some() || nets_not_to_route.is_some();
+    if selects_nets && native_bridge_mode != "disable" {
+        return Ok(invalid_export_argument(
+            "native_bridge_mode",
+            "net selection writes nets without pins, which only the Rust writer does; use 'disable'",
+        ));
+    }
 
     if !extension_is(&board_path, "kicad_pcb") {
         return Ok(invalid_export_argument(
@@ -1221,7 +1275,7 @@ async fn handle_export_specctra_dsn(
         Ok((export, before))
     })
     .await?;
-    let (snapshot, source_snapshot) = match export {
+    let (mut snapshot, source_snapshot) = match export {
         Ok(export) => export,
         Err(reason) => {
             return Ok(CallToolResult::error_kind(
@@ -1232,6 +1286,19 @@ async fn handle_export_specctra_dsn(
             ));
         }
     };
+    if let Err(error) =
+        snapshot.select_routed_nets(nets_to_route.as_ref(), nets_not_to_route.as_ref())
+    {
+        return Ok(invalid_export_argument(
+            if nets_to_route.is_some() {
+                "nets_to_route"
+            } else {
+                "nets_not_to_route"
+            },
+            format!("{error:#}"),
+        ));
+    }
+    let unrouted_nets: Vec<String> = snapshot.unrouted_nets().iter().cloned().collect();
     // Preserve the method string shipped with the Rust exporter so existing
     // callers do not break when the optional native path is introduced.
     let mut method = "kicad_ipc_snapshot";
@@ -1372,6 +1439,7 @@ async fn handle_export_specctra_dsn(
                 .as_ref()
                 .map(|record| record["rules"].clone())
                 .unwrap_or_else(|| json!([])),
+            "unrouted_nets": unrouted_nets,
             "capabilities": {
                 "dsn_export_available": true,
                 "ses_import_available": false,

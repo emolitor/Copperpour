@@ -71,6 +71,8 @@ pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
 mod pcb_item_transform;
 pub mod pcb_routing;
+mod pcb_routing_delete;
+mod pcb_routing_lock;
 pub(crate) mod pcb_sync;
 mod pcb_teardrops;
 pub(crate) mod pcb_text;

@@ -743,6 +743,58 @@ fn router_settings_with_neck(
     Some(settings)
 }
 
+/// The DSN classes that hold nets the export left out of routing, by name.
+fn unrouted_classes(dsn: &str) -> Vec<String> {
+    let prefix = crate::specctra::UNROUTED_CLASS_PREFIX;
+    let mut classes: Vec<String> = dsn
+        .split("(class ")
+        .skip(1)
+        .filter_map(|rest| rest.split_whitespace().next())
+        .map(|name| name.trim_matches('"').trim_end_matches(')').to_string())
+        .filter(|name| name.starts_with(prefix))
+        .collect();
+    classes.sort();
+    classes.dedup();
+    classes
+}
+
+/// `router_settings` with `classes` added to `autorouter.ignore_net_classes`,
+/// keeping any classes the caller listed there.
+fn router_settings_ignoring(
+    router_settings: Option<serde_json::Map<String, serde_json::Value>>,
+    classes: &[String],
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if classes.is_empty() {
+        return router_settings;
+    }
+    let mut settings = router_settings.unwrap_or_default();
+    let autorouter = settings.entry("autorouter").or_insert_with(|| json!({}));
+    if !autorouter.is_object() {
+        *autorouter = json!({});
+    }
+    let ignore = autorouter
+        .as_object_mut()
+        .expect("autorouter is an object")
+        .entry("ignore_net_classes")
+        .or_insert_with(|| json!([]));
+    let mut names: Vec<String> = ignore
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|name| name.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for class in classes {
+        if !names.contains(class) {
+            names.push(class.clone());
+        }
+    }
+    *ignore = json!(names);
+    Some(settings)
+}
+
 /// The `route_specctra_dsn` tool, which `integration`'s handler delegates to.
 pub(crate) async fn route_specctra_dsn(
     args: &serde_json::Value,
@@ -819,6 +871,11 @@ pub(crate) async fn route_specctra_dsn(
         .transpose()
         .map_err(|_| anyhow::anyhow!("max_passes is too large"))?;
     let job_timeout_seconds = args["job_timeout_seconds"].as_u64();
+    // Nets the export left out of routing sit in classes Freerouting is told
+    // to ignore; their pins stay, so their locked copper stays connected.
+    let ignored_net_classes = std::fs::read_to_string(&dsn)
+        .map(|text| unrouted_classes(&text))
+        .unwrap_or_default();
     let settings = mcp::RouteSettings {
         max_passes,
         optimizer_enabled: args["optimizer_enabled"].as_bool(),
@@ -837,9 +894,12 @@ pub(crate) async fn route_specctra_dsn(
                 .collect()
         }),
         plane_as_obstacle: args["plane_as_obstacle"].as_bool(),
-        router_settings: router_settings_with_neck(
-            args["router_settings"].as_object().cloned(),
-            project.neck_width_um,
+        router_settings: router_settings_ignoring(
+            router_settings_with_neck(
+                args["router_settings"].as_object().cloned(),
+                project.neck_width_um,
+            ),
+            &ignored_net_classes,
         ),
         poll_interval: std::time::Duration::from_secs(3),
         overall_timeout: std::time::Duration::from_secs(overall_timeout_seconds),
@@ -874,13 +934,11 @@ pub(crate) async fn route_specctra_dsn(
         }
     };
     match mcp::route_local(&jar, &dsn, &ses_output, &settings, &project.sent).await {
-        Ok(evidence) => Ok(CallToolResult::json(&route_response(
-            &evidence,
-            &project,
-            &jar,
-            &dsn,
-            &ses_output,
-        ))),
+        Ok(evidence) => {
+            let mut body = route_response(&evidence, &project, &jar, &dsn, &ses_output);
+            body["ignored_net_classes"] = json!(ignored_net_classes);
+            Ok(CallToolResult::json(&body))
+        }
         Err(error) => routing_failed(error),
     }
 }
@@ -2266,5 +2324,33 @@ mod freerouting_tests {
         assert_eq!(body["bridge_available"], true);
         assert!(body["native_mcp_tool_count"].as_u64().unwrap() >= 6);
         assert!(body["server_protocol_version"].as_str().is_some());
+    }
+
+    /// The export's unrouted classes are found in the DSN and added to
+    /// Freerouting's ignored classes, beside any the caller listed.
+    #[test]
+    fn unrouted_classes_are_found_and_ignored_beside_the_callers() {
+        let dsn = "(network\n  (class copperpour_class_0001 VCC (circuit (use_via v)))\n  \
+                   (class copperpour_unrouted_0001 GND (circuit (use_via v)))\n  \
+                   (class \"copperpour_unrouted_0002\" +3V3)\n)";
+        let classes = unrouted_classes(dsn);
+        assert_eq!(
+            classes,
+            ["copperpour_unrouted_0001", "copperpour_unrouted_0002"]
+        );
+        assert!(unrouted_classes("(network (class copperpour_class_0001 VCC))").is_empty());
+
+        let mut caller = serde_json::Map::new();
+        caller.insert(
+            "autorouter".into(),
+            json!({"max_passes": 5, "ignore_net_classes": ["mine"]}),
+        );
+        let merged = router_settings_ignoring(Some(caller), &classes).unwrap();
+        assert_eq!(
+            merged["autorouter"],
+            json!({"max_passes": 5, "ignore_net_classes":
+                ["mine", "copperpour_unrouted_0001", "copperpour_unrouted_0002"]})
+        );
+        assert_eq!(router_settings_ignoring(None, &[]), None);
     }
 }
