@@ -62,6 +62,7 @@ mod pad_primitives;
 pub mod pcb_board;
 mod pcb_board_outline;
 pub mod pcb_board_rule_area;
+mod pcb_board_zone_edit;
 mod pcb_board_zones;
 pub mod pcb_components;
 pub mod pcb_copper;

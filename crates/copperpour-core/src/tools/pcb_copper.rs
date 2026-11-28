@@ -12,6 +12,7 @@ pub fn tools() -> Vec<ToolDef> {
         super::pcb_copper_apply::tool(),
         super::pcb_via_positions::tool(),
         super::pcb_item_transform::tool(),
+        super::pcb_board_zone_edit::tool(),
     ];
     tools.extend(super::pcb_teardrops::tools());
     tools
