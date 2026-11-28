@@ -128,6 +128,7 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
     "query_vias",
     // pcb_copper
     "get_teardrop_settings",
+    "plan_zone_stitching",
     // placement
     "get_placement_overview",
     "score_placement",
