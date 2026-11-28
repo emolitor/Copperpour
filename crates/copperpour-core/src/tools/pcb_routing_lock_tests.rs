@@ -12,12 +12,13 @@ const BOARD: &str =
     include_str!("../../../copperpour-ipc/tests/fixtures/teardrops_kicad10.kicad_pcb");
 
 #[derive(Default)]
-struct State {
-    items: BTreeMap<String, Item>,
+pub(crate) struct State {
+    pub(crate) items: BTreeMap<String, Item>,
     precommit: Option<BTreeMap<String, Item>>,
-    updates: usize,
-    generation: u32,
-    race: bool,
+    pub(crate) updates: usize,
+    pub(crate) deletes: usize,
+    pub(crate) generation: u32,
+    pub(crate) race: bool,
     refuse_update: bool,
 }
 
@@ -43,7 +44,7 @@ fn point(x_mm: i64, y_mm: i64) -> Option<Vector2> {
 
 /// Two GND tracks, a ROW1 track, a ROW1 arc, a GND via and a ROW1 via, all
 /// unlocked except the ROW1 via.
-fn fixture() -> State {
+pub(crate) fn fixture() -> State {
     let mut state = State::default();
     let unlocked = LockedState::LsUnlocked as i32;
     let items = [
@@ -202,6 +203,26 @@ fn answer(
                 "kiapi.common.commands.UpdateItemsResponse",
             ))
         }
+        "DeleteItems" => {
+            let request = commands::DeleteItems::decode(bytes).unwrap();
+            state.deletes += 1;
+            let mut deleted_items = Vec::new();
+            for id in &request.item_ids {
+                state.items.remove(&id.value);
+                deleted_items.push(commands::ItemDeletionResult {
+                    id: Some(id.clone()),
+                    status: commands::ItemDeletionStatus::IdsOk as i32,
+                });
+            }
+            Some(pack_any(
+                &commands::DeleteItemsResponse {
+                    status: ItemRequestStatus::IrsOk as i32,
+                    deleted_items,
+                    ..Default::default()
+                },
+                "kiapi.common.commands.DeleteItemsResponse",
+            ))
+        }
         "EndCommit" => {
             let request = commands::EndCommit::decode(bytes).unwrap();
             if request.action == commands::CommitAction::CmaDrop as i32 {
@@ -216,16 +237,16 @@ fn answer(
     }
 }
 
-struct Scene {
+pub(crate) struct Scene {
     _dir: tempfile::TempDir,
     path: std::path::PathBuf,
-    state: Shared<Mutex<State>>,
+    pub(crate) state: Shared<Mutex<State>>,
     _server: MockIpcServer,
     handler: McpHandler,
 }
 
 impl Scene {
-    async fn new(state: State) -> Self {
+    pub(crate) async fn new(state: State) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("teardrops_kicad10.kicad_pcb");
         std::fs::write(&path, BOARD).unwrap();
@@ -251,12 +272,16 @@ impl Scene {
         }
     }
 
-    async fn call(&self, mut args: Value) -> (bool, Value) {
+    async fn call(&self, args: Value) -> (bool, Value) {
+        self.call_tool("set_routing_lock", args).await
+    }
+
+    pub(crate) async fn call_tool(&self, name: &str, mut args: Value) -> (bool, Value) {
         args["board"] = json!(self.path);
         let response = self
             .handler
             .handle_message(json!({"jsonrpc": "2.0", "id": 1,
-            "method": "tools/call", "params": {"name": "set_routing_lock", "arguments": args}}))
+            "method": "tools/call", "params": {"name": name, "arguments": args}}))
             .await
             .unwrap();
         let result = response.result.unwrap();

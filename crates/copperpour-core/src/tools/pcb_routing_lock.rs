@@ -73,14 +73,14 @@ pub(crate) fn tool() -> ToolDef {
 
 /// One routing item as KiCad stores it.
 #[derive(Debug, Clone, PartialEq)]
-enum Item {
+pub(super) enum Item {
     Track(Track),
     Arc(Arc),
     Via(Box<Via>),
 }
 
 impl Item {
-    fn decode(any: &prost_types::Any) -> anyhow::Result<Option<Self>> {
+    pub(super) fn decode(any: &prost_types::Any) -> anyhow::Result<Option<Self>> {
         let bytes = any.value.as_slice();
         Ok(match any_type_name(any) {
             TRACK => Some(Item::Track(Track::decode(bytes)?)),
@@ -90,7 +90,7 @@ impl Item {
         })
     }
 
-    fn kind(&self) -> &'static str {
+    pub(super) fn kind(&self) -> &'static str {
         match self {
             Item::Track(_) => "track",
             Item::Arc(_) => "arc",
@@ -98,7 +98,7 @@ impl Item {
         }
     }
 
-    fn id(&self) -> Option<&str> {
+    pub(super) fn id(&self) -> Option<&str> {
         match self {
             Item::Track(item) => item.id.as_ref(),
             Item::Arc(item) => item.id.as_ref(),
@@ -107,7 +107,7 @@ impl Item {
         .map(|id| id.value.as_str())
     }
 
-    fn net(&self) -> &str {
+    pub(super) fn net(&self) -> &str {
         match self {
             Item::Track(item) => item.net.as_ref(),
             Item::Arc(item) => item.net.as_ref(),
@@ -116,7 +116,7 @@ impl Item {
         .map_or("", |net| net.name.as_str())
     }
 
-    fn locked(&self) -> i32 {
+    pub(super) fn locked(&self) -> i32 {
         match self {
             Item::Track(item) => item.locked,
             Item::Arc(item) => item.locked,
@@ -134,7 +134,7 @@ impl Item {
         item
     }
 
-    fn pack(&self) -> prost_types::Any {
+    pub(super) fn pack(&self) -> prost_types::Any {
         match self {
             Item::Track(item) => pack_any(item, TRACK),
             Item::Arc(item) => pack_any(item, ARC),
@@ -152,20 +152,26 @@ impl Item {
 }
 
 #[derive(Debug)]
-enum Selection {
+pub(super) enum Selection {
     Uuids(BTreeSet<String>),
     Nets(BTreeSet<String>),
     All,
 }
 
+/// Which routing items a request names: a selection narrowed to kinds.
+#[derive(Debug)]
+pub(super) struct Picked {
+    pub(super) selection: Selection,
+    pub(super) kinds: BTreeSet<&'static str>,
+}
+
 #[derive(Debug)]
 struct Request {
     locked: bool,
-    selection: Selection,
-    kinds: BTreeSet<&'static str>,
+    picked: Picked,
 }
 
-fn string_set(args: &Value, field: &str) -> Refusal<BTreeSet<String>> {
+pub(super) fn string_set(args: &Value, field: &str) -> Refusal<BTreeSet<String>> {
     let items = args[field]
         .as_array()
         .ok_or_else(|| invalid_arg(field, "must be an array of strings"))?;
@@ -192,6 +198,14 @@ fn parse(args: &Value) -> Refusal<Request> {
         .get("locked")
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid_arg("locked", "must be true or false"))?;
+    Ok(Request {
+        locked,
+        picked: parse_picked(args)?,
+    })
+}
+
+/// The `uuids` / `nets` / `all` selection and its `item_types`.
+pub(super) fn parse_picked(args: &Value) -> Refusal<Picked> {
     let given: Vec<_> = ["uuids", "nets", "all"]
         .into_iter()
         .filter(|field| args.get(*field).is_some())
@@ -230,18 +244,14 @@ fn parse(args: &Value) -> Refusal<Request> {
             kinds
         }
     };
-    Ok(Request {
-        locked,
-        selection,
-        kinds,
-    })
+    Ok(Picked { selection, kinds })
 }
 
-/// Every routing item `request` selects, by UUID.
-fn select(
+/// Every routing item `request` selects, by UUID, or why the selection is refused.
+pub(super) fn select(
     client: &KiCadIpcClient,
     document: &DocumentSpecifier,
-    request: &Request,
+    request: &Picked,
 ) -> anyhow::Result<Result<BTreeMap<String, Item>, Vec<String>>> {
     let mut selected = BTreeMap::new();
     let anys = match &request.selection {
@@ -315,7 +325,7 @@ fn select(
 }
 
 /// The changed items, read back by UUID; every one must come back once.
-fn read_back(
+pub(super) fn read_back(
     client: &KiCadIpcClient,
     document: &DocumentSpecifier,
     ids: &[String],
@@ -395,7 +405,7 @@ fn apply(
         LockedState::LsUnlocked
     };
     let contents = snapshot(client, document)?;
-    let selected = match select(client, document, request)? {
+    let selected = match select(client, document, &request.picked)? {
         Ok(selected) => selected,
         Err(reasons) => return Ok(blocked(OPERATION, reasons)),
     };
@@ -406,7 +416,7 @@ fn apply(
         .iter()
         .map(|(id, item)| (id.clone(), item.with_locked(target)))
         .collect();
-    let nets_without_routing: Vec<_> = match &request.selection {
+    let nets_without_routing: Vec<_> = match &request.picked.selection {
         Selection::Nets(nets) => nets
             .iter()
             .filter(|net| {
@@ -584,7 +594,7 @@ async fn handle_set_routing_lock(
 }
 
 /// The `changed_count` of a successful response, else 0.
-fn changed_count(result: &CallToolResult) -> usize {
+pub(super) fn changed_count(result: &CallToolResult) -> usize {
     let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first() else {
         return 0;
     };
@@ -596,4 +606,4 @@ fn changed_count(result: &CallToolResult) -> usize {
 
 #[cfg(test)]
 #[path = "pcb_routing_lock_tests.rs"]
-mod tests;
+pub(super) mod tests;
