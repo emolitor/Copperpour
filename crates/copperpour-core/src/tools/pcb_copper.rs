@@ -4,6 +4,8 @@
 //! `get_teardrop_settings` and `set_teardrop_settings` read and change native
 //! pad and via teardrops (#555). `set_via_positions` batch-moves existing vias (#651).
 //! `transform_pcb_items` moves or turns board items as one rigid block (#652).
+//! `plan_zone_stitching` finds cut-off pieces of a net's pours and proposes
+//! stitching in `apply_copper`'s shape, without writing.
 
 use crate::tools::ToolDef;
 
@@ -12,6 +14,7 @@ pub fn tools() -> Vec<ToolDef> {
         super::pcb_copper_apply::tool(),
         super::pcb_via_positions::tool(),
         super::pcb_item_transform::tool(),
+        super::pcb_zone_stitching::tool(),
     ];
     tools.extend(super::pcb_teardrops::tools());
     tools
