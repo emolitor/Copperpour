@@ -144,7 +144,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_review",
-        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health",
+        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health, keyboard switch-matrix routing",
         category: "review",
     },
     ToolsetMeta {
@@ -241,7 +241,12 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "integration" => Some(integration::tools()),
         "verification" => Some(verification::tools()),
         "config" => Some(config::tools()),
-        "design_review" => Some(design_review::tools()),
+        "design_review" => Some(
+            design_review::tools()
+                .into_iter()
+                .chain([key_matrix::tool()])
+                .collect(),
+        ),
         "templates" => Some(templates::tools()),
         "manufacturing" => Some(manufacturing::tools()),
         _ => None,

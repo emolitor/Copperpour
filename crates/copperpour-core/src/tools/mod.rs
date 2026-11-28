@@ -42,6 +42,7 @@ pub(crate) mod footprint_rename;
 #[cfg(any(feature = "jlcpcb", feature = "freerouting"))]
 pub mod integration;
 pub(crate) mod ipc_recovery;
+pub mod key_matrix;
 #[cfg(test)]
 mod kicad10_schematic_identity_tests;
 #[cfg(feature = "jlcpcb")]
