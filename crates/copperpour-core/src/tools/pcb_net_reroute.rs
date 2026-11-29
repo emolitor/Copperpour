@@ -34,7 +34,7 @@ pub(crate) fn tool() -> ToolDef {
          (router_preset and router_settings as route_specctra_dsn takes them), and the session \
          is planned as plan_specctra_ses_import plans it. The response compares the nets' copper \
          now with the trial's (per net and in total: via count, length, length per layer) and \
-         judges the trial against `accept` (by default: every connection routed, no more vias, \
+         judges the trial against `accept` (by default: every pad of each net joined, no more vias, \
          and at most 15 % + 5 mm more copper). It also gives `apply`: the `delete_routing` \
          arguments that remove the nets' current copper and the `apply_copper` arguments that \
          create the trial's, each to be run dry first and applied with its own revision, and \
@@ -201,6 +201,131 @@ fn without_net_copper(source: &str, nets: &BTreeSet<String>) -> anyhow::Result<(
     Ok((out, spans.len()))
 }
 
+/// One piece of a net's copper: centre line from a to b (a pad or via has
+/// a == b), half its width, and its copper layers.
+type CopperItem<'a> = ((f64, f64), (f64, f64), f64, Vec<&'a str>);
+
+/// How the trial's copper joins one net's pads: the pad count and the
+/// number of separate groups they fall into (1 when the net is complete).
+///
+/// Items touch on a shared copper layer when their copper overlaps: a pad
+/// is taken as a circle of half its larger size around its anchor, a via
+/// as a circle of half its size on every layer, a track as its centre line
+/// widened by half its width. A through-hole pad is on both outer layers,
+/// an SMD pad on its footprint's side.
+fn pad_groups(
+    tree: &copperpour_sexp::SexpNode,
+    net: &str,
+    plan: &crate::specctra_ses::SesImportPlan,
+) -> (usize, usize) {
+    use copperpour_sexp::board::{footprint_reference, footprints, PcbConnectivityIndex, Side};
+    const BOTH: [&str; 2] = ["F.Cu", "B.Cu"];
+    let mut pad_radius: BTreeMap<(String, String), f64> = BTreeMap::new();
+    for footprint in footprints(tree) {
+        let Some(reference) = footprint_reference(footprint) else {
+            continue;
+        };
+        for pad in footprint.find_all("pad") {
+            let number = pad
+                .get(1)
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            let size = pad.find("size");
+            let radius = size
+                .map(|size| {
+                    size.get_f64(1)
+                        .unwrap_or(0.0)
+                        .max(size.get_f64(2).unwrap_or(0.0))
+                        / 2.0
+                })
+                .unwrap_or(0.0);
+            let entry = pad_radius.entry((reference.clone(), number)).or_insert(0.0);
+            *entry = entry.max(radius);
+        }
+    }
+    // (centre a, centre b, half width, layers): a pad or via has a == b.
+    let mut items: Vec<CopperItem> = Vec::new();
+    let index = PcbConnectivityIndex::build(tree);
+    let pads = index.pads_of_net(net);
+    for pad in pads {
+        let radius = pad_radius
+            .get(&(pad.reference.clone(), pad.pad_number.clone()))
+            .copied()
+            .unwrap_or(0.0);
+        let layers = if pad.reaches_both_faces {
+            BOTH.to_vec()
+        } else {
+            match pad.layer_side {
+                Side::Front => vec!["F.Cu"],
+                Side::Back => vec!["B.Cu"],
+            }
+        };
+        items.push((pad.at, pad.at, radius, layers));
+    }
+    for via in plan.vias.iter().filter(|via| via.net_name == net) {
+        let at = (via.x_mm, via.y_mm);
+        items.push((at, at, via.size_mm / 2.0, BOTH.to_vec()));
+    }
+    for track in plan.tracks.iter().filter(|track| track.net_name == net) {
+        items.push((
+            (track.x1_mm, track.y1_mm),
+            (track.x2_mm, track.y2_mm),
+            track.width_mm / 2.0,
+            vec![track.layer.as_str()],
+        ));
+    }
+    let mut parent: Vec<usize> = (0..items.len()).collect();
+    fn find(parent: &mut [usize], mut at: usize) -> usize {
+        while parent[at] != at {
+            parent[at] = parent[parent[at]];
+            at = parent[at];
+        }
+        at
+    }
+    for left in 0..items.len() {
+        for right in left + 1..items.len() {
+            let (a, b) = (&items[left], &items[right]);
+            if !a.3.iter().any(|layer| b.3.contains(layer)) {
+                continue;
+            }
+            if segment_distance(a.0, a.1, b.0, b.1) <= a.2 + b.2 + 1e-6 {
+                let (x, y) = (find(&mut parent, left), find(&mut parent, right));
+                parent[x] = y;
+            }
+        }
+    }
+    let groups: BTreeSet<usize> = (0..pads.len()).map(|pad| find(&mut parent, pad)).collect();
+    (pads.len(), groups.len())
+}
+
+/// The shortest distance between segments a0-a1 and b0-b1 (either may be a
+/// point).
+fn segment_distance(a0: (f64, f64), a1: (f64, f64), b0: (f64, f64), b1: (f64, f64)) -> f64 {
+    fn point_to_segment(p: (f64, f64), s0: (f64, f64), s1: (f64, f64)) -> f64 {
+        let (dx, dy) = (s1.0 - s0.0, s1.1 - s0.1);
+        let length2 = dx * dx + dy * dy;
+        let t = if length2 == 0.0 {
+            0.0
+        } else {
+            (((p.0 - s0.0) * dx + (p.1 - s0.1) * dy) / length2).clamp(0.0, 1.0)
+        };
+        ((p.0 - s0.0 - t * dx).powi(2) + (p.1 - s0.1 - t * dy).powi(2)).sqrt()
+    }
+    fn cross(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+        (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
+    }
+    let (d1, d2) = (cross(b0, b1, a0), cross(b0, b1, a1));
+    let (d3, d4) = (cross(a0, a1, b0), cross(a0, a1, b1));
+    if d1 * d2 < 0.0 && d3 * d4 < 0.0 {
+        return 0.0;
+    }
+    point_to_segment(a0, b0, b1)
+        .min(point_to_segment(a1, b0, b1))
+        .min(point_to_segment(b0, a0, a1))
+        .min(point_to_segment(b1, a0, a1))
+}
+
 /// Totals over a per-net figure map (`via_count`, `length_mm`,
 /// `length_mm_by_layer`).
 fn totals(nets: &Value) -> (i64, f64, BTreeMap<String, f64>) {
@@ -231,18 +356,17 @@ fn totals_json((vias, length, by_layer): &(i64, f64, BTreeMap<String, f64>)) -> 
 /// Why the trial fails `accept`; empty when it passes.
 fn judge(
     accept: &Accept,
-    unrouted: Option<u64>,
+    incomplete: &[String],
     arcs: usize,
     current: &(i64, f64, BTreeMap<String, f64>),
     trial: &(i64, f64, BTreeMap<String, f64>),
 ) -> Vec<String> {
     let mut reasons = Vec::new();
-    if accept.require_complete {
-        match unrouted {
-            Some(0) => {}
-            Some(count) => reasons.push(format!("{count} connection(s) left unrouted")),
-            None => reasons.push("Freerouting did not report its unrouted connections".into()),
-        }
+    if accept.require_complete && !incomplete.is_empty() {
+        reasons.push(format!(
+            "the trial leaves pads unjoined on {}",
+            incomplete.join(", ")
+        ));
     }
     if arcs > 0 {
         reasons.push(format!(
@@ -482,7 +606,17 @@ async fn handle_plan_net_reroute(
     let trial_nets = super::pcb_routing::session_nets(&plan);
     let current = totals(&current_nets);
     let trial = totals(&trial_nets);
-    let reasons = judge(&accept, unrouted, plan.arcs.len(), &current, &trial);
+    let ripped_tree = parse_sexp(&ripped).context("parse the board without the nets' copper")?;
+    let mut completeness = BTreeMap::new();
+    let mut incomplete = Vec::new();
+    for net in &nets {
+        let (pads, groups) = pad_groups(&ripped_tree, net, &plan);
+        if groups > 1 {
+            incomplete.push(net.clone());
+        }
+        completeness.insert(net.clone(), json!({"pads": pads, "pad_groups": groups}));
+    }
+    let reasons = judge(&accept, &incomplete, plan.arcs.len(), &current, &trial);
     let change_by_layer: BTreeMap<String, f64> = current
         .2
         .keys()
@@ -506,6 +640,7 @@ async fn handle_plan_net_reroute(
         "ses_path": ses_path,
         "routing": {
             "unrouted_connections": unrouted,
+            "completeness": completeness,
             "router_preset": args.get("router_preset"),
             "ignored_net_classes": routing["ignored_net_classes"],
             "freerouting": routing,

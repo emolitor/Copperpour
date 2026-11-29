@@ -11,8 +11,11 @@ The response compares the nets' copper now with the trial's, per net and in
 total: via count, length and length per layer. It judges the trial against
 `accept`:
 
-- `require_complete` (default true): Freerouting reports no unrouted
-  connection.
+- `require_complete` (default true): the trial's copper joins every pad of
+  each named net. This is checked from the board's pads and the planned tracks
+  and vias, since Freerouting's own count covers the whole board and is not
+  always reported. `routing.completeness` gives each net's pad count and the
+  number of groups they fall into.
 - `max_via_change` (default 0): trial vias minus current vias.
 - `max_length_ratio` (default 1.15) and `length_slack_mm` (default 5): the
   trial's length is at most the current length times the ratio plus the slack.

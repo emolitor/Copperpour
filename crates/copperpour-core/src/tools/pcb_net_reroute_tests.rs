@@ -83,35 +83,22 @@ fn a_trial_is_judged_against_each_criterion() {
             .collect()
     };
     let current = (3, 100.0, layers(60.0, 40.0));
-    assert!(judge(
-        &accept,
-        Some(0),
-        0,
-        &current,
-        &(2, 104.0, layers(64.0, 40.0))
-    )
-    .is_empty());
+    let none: &[String] = &[];
+    let col1 = ["COL1".to_string()];
+    assert!(judge(&accept, none, 0, &current, &(2, 104.0, layers(64.0, 40.0))).is_empty());
 
-    let reasons = |unrouted, arcs, trial| judge(&accept, unrouted, arcs, &current, &trial);
-    assert!(reasons(Some(2), 0, (2, 90.0, layers(50.0, 40.0)))[0].contains("2 connection(s)"));
-    assert!(reasons(None, 0, (2, 90.0, layers(50.0, 40.0)))[0].contains("did not report"));
-    assert!(reasons(Some(0), 1, (2, 90.0, layers(50.0, 40.0)))[0].contains("arc"));
-    assert!(reasons(Some(0), 0, (4, 90.0, layers(50.0, 40.0)))[0].contains("via count"));
-    assert!(reasons(Some(0), 0, (2, 121.0, layers(60.0, 61.0)))[0].contains("length 121"));
-    assert!(reasons(Some(0), 0, (2, 100.0, layers(71.0, 29.0)))[0].contains("F.Cu length grows"));
+    let reasons = |open: &[String], arcs, trial| judge(&accept, open, arcs, &current, &trial);
+    assert!(reasons(&col1, 0, (2, 90.0, layers(50.0, 40.0)))[0].contains("unjoined on COL1"));
+    assert!(reasons(none, 1, (2, 90.0, layers(50.0, 40.0)))[0].contains("arc"));
+    assert!(reasons(none, 0, (4, 90.0, layers(50.0, 40.0)))[0].contains("via count"));
+    assert!(reasons(none, 0, (2, 121.0, layers(60.0, 61.0)))[0].contains("length 121"));
+    assert!(reasons(none, 0, (2, 100.0, layers(71.0, 29.0)))[0].contains("F.Cu length grows"));
 
     let lenient = Accept {
         require_complete: false,
         ..accept.clone()
     };
-    assert!(judge(
-        &lenient,
-        Some(2),
-        0,
-        &current,
-        &(2, 90.0, layers(50.0, 40.0))
-    )
-    .is_empty());
+    assert!(judge(&lenient, &col1, 0, &current, &(2, 90.0, layers(50.0, 40.0))).is_empty());
 }
 
 /// The keyboard_matrix preset is for two copper layers, and the caller's
@@ -186,4 +173,84 @@ async fn route_refuses_a_preset_for_the_wrong_layer_count_before_routing() {
         assert!(text.contains(expected), "{text}");
         assert!(!temp.path().join("board.ses").exists());
     }
+}
+
+fn plan_with(
+    tracks: Vec<crate::specctra_ses::SesTrack>,
+    vias: Vec<crate::specctra_ses::SesVia>,
+) -> crate::specctra_ses::SesImportPlan {
+    crate::specctra_ses::SesImportPlan {
+        board_path: String::new(),
+        source_sha256: String::new(),
+        session_id: String::new(),
+        locked_track_count: 0,
+        locked_via_count: 0,
+        zones: Vec::new(),
+        tracks,
+        arcs: Vec::new(),
+        vias,
+    }
+}
+
+fn track(layer: &str, from: (f64, f64), to: (f64, f64)) -> crate::specctra_ses::SesTrack {
+    crate::specctra_ses::SesTrack {
+        net_name: "GND".to_string(),
+        layer: layer.to_string(),
+        width_mm: 0.25,
+        x1_mm: from.0,
+        y1_mm: from.1,
+        x2_mm: to.0,
+        y2_mm: to.1,
+    }
+}
+
+/// A net is complete only when the trial's copper joins all its pads: the
+/// two-resistor board's GND pads (R1-2 at (100.5, 50), R2-1 at (109.5, 50),
+/// both F.Cu SMD) are joined by a front track and by a back track between
+/// two vias, but not by a track that stops short, nor by a back track alone.
+#[test]
+fn completeness_counts_the_pad_groups_the_trial_copper_joins() {
+    let tree = parse_sexp(include_str!(
+        "../../tests/fixtures/specctra_two_resistors.kicad_pcb"
+    ))
+    .unwrap();
+    let groups = |plan| pad_groups(&tree, "GND", &plan);
+    assert_eq!(groups(plan_with(vec![], vec![])), (2, 2));
+    let front = track("F.Cu", (100.6, 50.0), (109.4, 50.0));
+    assert_eq!(groups(plan_with(vec![front], vec![])), (2, 1));
+    let short = track("F.Cu", (100.6, 50.0), (105.0, 50.0));
+    assert_eq!(groups(plan_with(vec![short], vec![])), (2, 2));
+    let back = track("B.Cu", (100.6, 50.0), (109.4, 50.0));
+    assert_eq!(groups(plan_with(vec![back], vec![])), (2, 2));
+    let via = |x| crate::specctra_ses::SesVia {
+        net_name: "GND".to_string(),
+        padstack_name: String::new(),
+        x_mm: x,
+        y_mm: 51.0,
+        drill_mm: 0.3,
+        size_mm: 0.6,
+    };
+    let through_back = vec![
+        track("F.Cu", (100.5, 50.0), (101.0, 51.0)),
+        track("B.Cu", (101.0, 51.0), (109.0, 51.0)),
+        track("F.Cu", (109.0, 51.0), (109.5, 50.0)),
+    ];
+    assert_eq!(
+        groups(plan_with(
+            through_back.clone(),
+            vec![via(101.0), via(109.0)]
+        )),
+        (2, 1)
+    );
+    assert_eq!(groups(plan_with(through_back, vec![via(101.0)])), (2, 2));
+}
+
+#[test]
+fn segment_distance_handles_crossing_touching_and_points() {
+    assert_eq!(
+        segment_distance((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0)),
+        0.0
+    );
+    assert!((segment_distance((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)) - 1.0).abs() < 1e-9);
+    assert!((segment_distance((0.0, 1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)) - 1.0).abs() < 1e-9);
 }
