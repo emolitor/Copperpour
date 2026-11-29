@@ -101,8 +101,13 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "audit_manufacturing",
             "DFM checks for the configured fab house: component spacing, silkscreen overlap, \
-             via-in-pad, acid traps, board outline issues. Reads the saved .kicad_pcb file on \
-             disk (unsaved KiCad editor changes are excluded) and reports provenance.",
+             via-in-pad, acid traps, board outline issues. With profile 'jlcpcb_2layer' it also \
+             measures the board against JLCPCB's published 2-layer limits: overlapping holes, \
+             hole-to-hole and hole-to-board-edge webs, solder-mask bridges between pads (from \
+             the board's and each pad's mask expansion and the mask colour), and silkscreen \
+             line width and text size; each check names its limit and source. Reads the saved \
+             .kicad_pcb file on disk (unsaved KiCad editor changes are excluded) and reports \
+             provenance.",
             json!({
                 "type": "object",
                 "properties": {
@@ -111,6 +116,16 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "string",
                         "description": "Target manufacturer: 'jlcpcb' (default), 'pcbway', 'oshpark'",
                         "default": "jlcpcb"
+                    },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["jlcpcb_2layer"],
+                        "description": "Fab limits to measure the board against: 'jlcpcb_2layer' (JLCPCB 2-layer, 1 oz, from its capabilities page). Omitted, only the basic checks run"
+                    },
+                    "solder_mask_color": {
+                        "type": "string",
+                        "enum": ["Green", "Red", "Yellow", "Blue", "Purple", "Black", "White"],
+                        "description": "Solder mask colour for the profile's bridge limit; default the colour in the board's stackup, else green"
                     }
                 },
                 "required": ["board"]
@@ -641,6 +656,31 @@ async fn handle_audit_manufacturing(
 ) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
     let fab_house = args["fab_house"].as_str().unwrap_or("jlcpcb");
+    let profile = match &args["profile"] {
+        Value::Null => None,
+        Value::String(id) if id == super::fab_profile_jlcpcb::PROFILE_ID => Some(id.as_str()),
+        _ => {
+            return Ok(invalid_arg(
+                "profile",
+                &format!("must be '{}'", super::fab_profile_jlcpcb::PROFILE_ID),
+            ))
+        }
+    };
+    let mask_color = match &args["solder_mask_color"] {
+        Value::Null => None,
+        Value::String(color)
+            if ["Green", "Red", "Yellow", "Blue", "Purple", "Black", "White"]
+                .contains(&color.as_str()) =>
+        {
+            Some(color.as_str())
+        }
+        _ => {
+            return Ok(invalid_arg(
+                "solder_mask_color",
+                "must be one of Green, Red, Yellow, Blue, Purple, Black, White",
+            ))
+        }
+    };
     info!(board = %board_path.display(), fab_house = %fab_house, "[BETA] Running DFM audit");
 
     let content = tokio::fs::read_to_string(&board_path).await?;
@@ -727,6 +767,26 @@ async fn handle_audit_manufacturing(
         }
     }
 
+    let mut findings: Vec<Value> = findings
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+    let mut profile_body = None;
+    if profile.is_some() {
+        match super::fab_profile_jlcpcb::run(&tree, mask_color) {
+            Ok(mut result) => {
+                if let Some(Value::Array(found)) = result.get_mut("findings").map(Value::take) {
+                    findings.extend(found);
+                }
+                if let Some(map) = result.as_object_mut() {
+                    map.remove("findings");
+                }
+                profile_body = Some(result);
+            }
+            Err(reason) => return Ok(invalid_arg("profile", &reason)),
+        }
+    }
+
     let mut body = json!({
         "audit": "manufacturing",
         "fab_house": fab_house,
@@ -734,6 +794,9 @@ async fn handle_audit_manufacturing(
         "findings": findings,
         "summary": format!("{} DFM issues found for {}.", findings.len(), fab_house)
     });
+    if let Some(profile) = profile_body {
+        body["profile"] = profile;
+    }
     super::board_source::provenance(
         &mut body,
         json!({ "board": super::board_source::FROM_SAVED_BOARD }),
