@@ -347,6 +347,7 @@ enum StemSource {
 #[derive(Debug, Clone)]
 struct Footprint {
     reference: String,
+    lib_id: String,
     rotation: f64,
     kind: PartKind,
     stem: (f64, f64),
@@ -364,6 +365,12 @@ enum PadShape {
 #[derive(Debug, Clone)]
 struct Pad {
     footprint: usize,
+    /// The pad number; empty for unnumbered pads (paste, thermal vias).
+    number: String,
+    /// The schematic pin name and electrical type pcbnew copies onto the pad
+    /// (`pinfunction`, `pintype`), when the file carries them.
+    pin_function: Option<String>,
+    pin_type: Option<String>,
     net: Option<String>,
     at: (f64, f64),
     rotation: f64,
@@ -572,6 +579,7 @@ impl Board {
             };
             footprints.push(Footprint {
                 reference,
+                lib_id: lib_id.to_string(),
                 rotation: rot,
                 kind,
                 stem,
@@ -705,8 +713,20 @@ fn read_pad(
             [x, y, ..] => Some((*x, *y)),
         }
     });
+    let text = |tag: &str| {
+        pad.find_str(tag)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
     Some(Pad {
         footprint,
+        number: pad
+            .get(1)
+            .and_then(SexpNode::as_str)
+            .unwrap_or("")
+            .to_string(),
+        pin_function: text("pinfunction"),
+        pin_type: text("pintype"),
         net: resolve_net(pad, table),
         at,
         rotation,
@@ -955,6 +975,8 @@ struct NetGraph {
     node_of_pad: HashMap<usize, usize>,
     via_count_at: Vec<usize>,
     layers: Vec<String>,
+    /// A board position of each node: the first joined point that formed it.
+    positions: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -987,6 +1009,13 @@ impl NetGraph {
         let mut uf = UnionFind::new(pad_base + pads.len());
         let end = |t: usize, which: usize| t * 2 + which;
         let end_pos = |t: &Track, which: usize| if which == 0 { t.a } else { t.b };
+        let mut point_at: Vec<(f64, f64)> = Vec::with_capacity(pad_base + pads.len());
+        for track in &tracks {
+            point_at.push(track.a);
+            point_at.push(track.b);
+        }
+        point_at.extend(vias.iter().map(|v| v.at));
+        point_at.extend(pads.iter().map(|&p| board.pads[p].at));
 
         for (i, ti) in tracks.iter().enumerate() {
             for wi in 0..2 {
@@ -1062,10 +1091,15 @@ impl NetGraph {
         }
 
         let mut roots: HashMap<usize, usize> = HashMap::new();
+        let mut positions: Vec<(f64, f64)> = Vec::new();
         let mut node_of = |uf: &mut UnionFind, point: usize| {
             let root = uf.find(point);
             let next = roots.len();
-            *roots.entry(root).or_insert(next)
+            let node = *roots.entry(root).or_insert(next);
+            if node == positions.len() {
+                positions.push(point_at[point]);
+            }
+            node
         };
         let mut layers: Vec<String> = Vec::new();
         let mut layer_index = |name: &str| match layers.iter().position(|l| l == name) {
@@ -1116,6 +1150,7 @@ impl NetGraph {
             node_of_pad,
             via_count_at,
             layers,
+            positions,
         }
     }
 
@@ -1335,6 +1370,48 @@ fn net_copper(board: &Board, net: &str) -> (BTreeMap<String, f64>, f64, Option<f
     (by_layer, total, diagonal, vias)
 }
 
+/// The switches and diodes each net touches.
+fn net_parts(board: &Board) -> BTreeMap<String, NetParts> {
+    let mut nets: BTreeMap<String, NetParts> = BTreeMap::new();
+    for pad in &board.pads {
+        let Some(net) = &pad.net else { continue };
+        let parts = nets.entry(net.clone()).or_default();
+        match board.footprints[pad.footprint].kind {
+            PartKind::Switch => {
+                parts.switches.insert(pad.footprint);
+            }
+            PartKind::Diode => {
+                parts.diodes.insert(pad.footprint);
+            }
+            PartKind::Other => {}
+        }
+    }
+    nets
+}
+
+/// Classify nets by the footprints they touch, never by name.
+fn classify(nets: &BTreeMap<String, NetParts>) -> BTreeMap<&str, NetClass> {
+    let mut classes: BTreeMap<&str, NetClass> = BTreeMap::new();
+    for (net, parts) in nets {
+        let (s, d) = (parts.switches.len(), parts.diodes.len());
+        let class = if s >= 4 && s > d {
+            Some(NetClass::SwitchSide)
+        } else if d >= 4 {
+            Some(NetClass::DiodeSide)
+        } else if d == 1 && (1..=3).contains(&s) {
+            // One key position; two or three switches are alternate
+            // footprints of a multi-layout board.
+            Some(NetClass::KeyLink)
+        } else {
+            None
+        };
+        if let Some(class) = class {
+            classes.insert(net.as_str(), class);
+        }
+    }
+    classes
+}
+
 impl Analysis {
     fn run(board: &Board, options: &MatrixOptions) -> Self {
         let switch_count = board
@@ -1348,38 +1425,8 @@ impl Analysis {
             .filter(|f| f.kind == PartKind::Diode)
             .count();
 
-        let mut nets: BTreeMap<String, NetParts> = BTreeMap::new();
-        for pad in &board.pads {
-            let Some(net) = &pad.net else { continue };
-            let parts = nets.entry(net.clone()).or_default();
-            match board.footprints[pad.footprint].kind {
-                PartKind::Switch => {
-                    parts.switches.insert(pad.footprint);
-                }
-                PartKind::Diode => {
-                    parts.diodes.insert(pad.footprint);
-                }
-                PartKind::Other => {}
-            }
-        }
-        let mut classes: BTreeMap<&str, NetClass> = BTreeMap::new();
-        for (net, parts) in &nets {
-            let (s, d) = (parts.switches.len(), parts.diodes.len());
-            let class = if s >= 4 && s > d {
-                Some(NetClass::SwitchSide)
-            } else if d >= 4 {
-                Some(NetClass::DiodeSide)
-            } else if d == 1 && (1..=3).contains(&s) {
-                // One key position; two or three switches are alternate
-                // footprints of a multi-layout board.
-                Some(NetClass::KeyLink)
-            } else {
-                None
-            };
-            if let Some(class) = class {
-                classes.insert(net.as_str(), class);
-            }
-        }
+        let nets = net_parts(board);
+        let classes = classify(&nets);
         let unclassified_switch_nets = nets
             .iter()
             .filter(|(net, parts)| {
@@ -2017,6 +2064,9 @@ impl Analysis {
         })
     }
 }
+
+#[path = "matrix_pin_assignment.rs"]
+pub(crate) mod pin_assignment;
 
 #[cfg(test)]
 #[path = "key_matrix_tests.rs"]
