@@ -72,6 +72,8 @@ pub(crate) mod pcb_copper_check;
 pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
 mod pcb_item_transform;
+#[cfg(feature = "freerouting")]
+mod pcb_net_reroute;
 pub mod pcb_routing;
 mod pcb_routing_delete;
 mod pcb_routing_lock;

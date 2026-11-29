@@ -129,7 +129,7 @@ pub(super) fn round3(value: f64) -> f64 {
 
 /// Per-net figures of `items`, and the plan that recreates the tracks and
 /// vias with `apply_copper`, plus the arcs it cannot.
-fn summarize(items: &BTreeMap<String, Item>) -> (Value, Value, Vec<String>) {
+pub(super) fn summarize(items: &BTreeMap<String, Item>) -> (Value, Value, Vec<String>) {
     #[derive(Default)]
     struct Net {
         tracks: usize,

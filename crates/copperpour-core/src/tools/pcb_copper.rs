@@ -8,6 +8,8 @@
 //! `delete_routing` deletes them and returns a restore plan for `apply_copper`.
 //! `plan_zone_stitching` finds cut-off pieces of a net's pours and proposes
 //! stitching in `apply_copper`'s shape, without writing.
+//! `plan_net_reroute` tries re-routing named nets with Freerouting without
+//! changing the board, and judges the trial against the nets' copper now.
 
 use crate::tools::ToolDef;
 
@@ -22,5 +24,7 @@ pub fn tools() -> Vec<ToolDef> {
         super::pcb_board_zone_edit::tool(),
     ];
     tools.extend(super::pcb_teardrops::tools());
+    #[cfg(feature = "freerouting")]
+    tools.push(super::pcb_net_reroute::tool());
     tools
 }

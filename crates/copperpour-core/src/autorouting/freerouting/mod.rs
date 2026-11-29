@@ -743,6 +743,103 @@ fn router_settings_with_neck(
     Some(settings)
 }
 
+/// The router presets `router_preset` accepts.
+pub(crate) const ROUTER_PRESETS: &[&str] = &["keyboard_matrix"];
+
+/// The copper layers a DSN declares (`signal` and `power`), in order.
+fn dsn_copper_layer_count(dsn: &str) -> usize {
+    dsn.matches("(type signal)").count() + dsn.matches("(type power)").count()
+}
+
+/// The router settings a preset starts from, for a DSN with `layer_count`
+/// copper layers, or why it does not apply.
+///
+/// `keyboard_matrix`, for a two-layer key matrix: columns run vertically on
+/// the front and rows horizontally on the back (a trace against its layer's
+/// direction costs three times as much), a via costs as much as 300 mm of
+/// preferred-direction trace, and no via goes in or touches a pad.
+pub(crate) fn router_preset_settings(
+    name: &str,
+    layer_count: usize,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    match name {
+        "keyboard_matrix" => {
+            if layer_count != 2 {
+                return Err(format!(
+                    "the keyboard_matrix preset is for two copper layers; the DSN has {layer_count}"
+                ));
+            }
+            let preset = json!({
+                "scoring": {
+                    "via_costs": 300,
+                    "default_preferred_direction_trace_cost": 1.0,
+                    "default_undesired_direction_trace_cost": 3.0
+                },
+                "layers": [
+                    { "preferred_direction_horizontal": false },
+                    { "preferred_direction_horizontal": true }
+                ],
+                "autorouter": { "via_in_pad": false, "via_touching_pad": false }
+            });
+            Ok(preset.as_object().expect("preset is an object").clone())
+        }
+        _ => Err(format!(
+            "unknown router preset '{name}'; known presets: {}",
+            ROUTER_PRESETS.join(", ")
+        )),
+    }
+}
+
+/// `overrides` merged onto `base`: objects key by key, recursively; any
+/// other value (arrays included) replaces the base value whole.
+pub(crate) fn merge_router_settings(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    overrides: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in overrides {
+        match (base.get_mut(key), value) {
+            (Some(serde_json::Value::Object(base)), serde_json::Value::Object(value)) => {
+                merge_router_settings(base, value);
+            }
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/// The caller's `router_settings`, merged onto `router_preset`'s when one
+/// is named, or the refusal for a preset that does not apply to the DSN.
+fn effective_router_settings(
+    args: &serde_json::Value,
+    dsn: &Path,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, CallToolResult> {
+    let caller = args["router_settings"].as_object().cloned();
+    let Some(preset) = args.get("router_preset").filter(|value| !value.is_null()) else {
+        return Ok(caller);
+    };
+    let refuse = |reason: String| {
+        CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "router_preset".to_string(),
+                reason: reason.clone(),
+            },
+            format!("router_preset: {reason}. Nothing was routed."),
+        )
+    };
+    let name = preset
+        .as_str()
+        .ok_or_else(|| refuse("must be a string".to_string()))?;
+    let text = std::fs::read_to_string(dsn)
+        .map_err(|error| refuse(format!("cannot read the DSN {}: {error}", dsn.display())))?;
+    let mut settings =
+        router_preset_settings(name, dsn_copper_layer_count(&text)).map_err(refuse)?;
+    if let Some(caller) = &caller {
+        merge_router_settings(&mut settings, caller);
+    }
+    Ok(Some(settings))
+}
+
 /// The DSN classes that hold nets the export left out of routing, by name.
 fn unrouted_classes(dsn: &str) -> Vec<String> {
     let prefix = crate::specctra::UNROUTED_CLASS_PREFIX;
@@ -813,9 +910,13 @@ pub(crate) async fn route_specctra_dsn(
         Ok(project) => project,
         Err(refusal) => return Ok(refusal),
     };
+    let router_settings = match effective_router_settings(args, &dsn) {
+        Ok(settings) => settings,
+        Err(refusal) => return Ok(refusal),
+    };
     project.neck_width_um = match neck_from_project(
         args["neck_to_min_track_width"].as_bool().unwrap_or(false),
-        args["router_settings"].as_object(),
+        router_settings.as_ref(),
         &project,
     ) {
         Ok(neck) => neck,
@@ -846,8 +947,8 @@ pub(crate) async fn route_specctra_dsn(
     // checked is the one sent: the named argument wins over router_settings.
     let threshold_sent = match args["optimizer_improvement_threshold"].as_f64() {
         Some(threshold) => Some(("optimizer_improvement_threshold", threshold)),
-        None => args["router_settings"]
-            .as_object()
+        None => router_settings
+            .as_ref()
             .and_then(mcp::router_settings_threshold)
             .map(|threshold| (mcp::ROUTER_SETTINGS_THRESHOLD, threshold)),
     };
@@ -895,10 +996,7 @@ pub(crate) async fn route_specctra_dsn(
         }),
         plane_as_obstacle: args["plane_as_obstacle"].as_bool(),
         router_settings: router_settings_ignoring(
-            router_settings_with_neck(
-                args["router_settings"].as_object().cloned(),
-                project.neck_width_um,
-            ),
+            router_settings_with_neck(router_settings.clone(), project.neck_width_um),
             &ignored_net_classes,
         ),
         poll_interval: std::time::Duration::from_secs(3),
@@ -937,6 +1035,9 @@ pub(crate) async fn route_specctra_dsn(
         Ok(evidence) => {
             let mut body = route_response(&evidence, &project, &jar, &dsn, &ses_output);
             body["ignored_net_classes"] = json!(ignored_net_classes);
+            if let Some(preset) = args["router_preset"].as_str() {
+                body["router_preset"] = json!(preset);
+            }
             Ok(CallToolResult::json(&body))
         }
         Err(error) => routing_failed(error),

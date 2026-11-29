@@ -1182,7 +1182,7 @@ fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<Stri
 
 /// The session's new copper per net, in `delete_routing`'s shape, so a
 /// re-route can be compared with the copper it replaces.
-fn session_nets(plan: &crate::specctra_ses::SesImportPlan) -> serde_json::Value {
+pub(super) fn session_nets(plan: &crate::specctra_ses::SesImportPlan) -> serde_json::Value {
     use super::pcb_routing_delete::{arc_length, distance, round3};
     #[derive(Default)]
     struct Net {

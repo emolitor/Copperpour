@@ -1129,6 +1129,58 @@ fn resolve_native_bridge_mode(args: &serde_json::Value) -> Result<&str, CallTool
     }
 }
 
+/// The board's custom rules, as the Specctra export accepts them. Custom
+/// rules are not carried to the router: a file whose every rule binds only
+/// pads, holes or silkscreen that routing never creates is accepted and
+/// bound to the manifest by its hash (the record returned); any other is
+/// refused (the refusal returned). No file: no record.
+pub(super) fn router_invariant_record(
+    board_path: &Path,
+) -> anyhow::Result<Result<Option<serde_json::Value>, CallToolResult>> {
+    let custom_rules_path = board_path.with_extension("kicad_dru");
+    if !custom_rules_path.is_file() {
+        return Ok(Ok(None));
+    }
+    let text = std::fs::read_to_string(&custom_rules_path)
+        .with_context(|| format!("read {}", custom_rules_path.display()))?;
+    Ok(match super::custom_rules::router_invariant_rules(&text) {
+        Ok(names) => Ok(Some(json!({
+            "rules_sha256": crate::hex::sha256_hex(text.as_bytes()),
+            "rules": names,
+        }))),
+        Err(why) => Err(CallToolResult::error_kind(
+            ToolErrorKind::HandlerError {
+                reason: format!(
+                    "{}: {} ({why})",
+                    crate::specctra_ses::CUSTOM_RULES_NOT_CARRIED,
+                    custom_rules_path.display()
+                ),
+            },
+            format!(
+                "Specctra export refused: {}; native export cannot bypass this check \
+                 ({}: {why})",
+                crate::specctra_ses::CUSTOM_RULES_NOT_CARRIED,
+                custom_rules_path.display()
+            ),
+        )),
+    })
+}
+
+/// `manifest` with the accepted custom rules and the file's hash recorded,
+/// so the import refuses a session once the rules file has changed.
+pub(super) fn manifest_with_rules(
+    manifest: &str,
+    record: Option<&serde_json::Value>,
+) -> anyhow::Result<String> {
+    let Some(record) = record else {
+        return Ok(manifest.to_string());
+    };
+    let mut manifest: serde_json::Value = serde_json::from_str(manifest)
+        .context("parse the routing manifest to record its custom rules")?;
+    manifest["router_invariant_rules"] = record.clone();
+    Ok(serde_json::to_string_pretty(&manifest)?)
+}
+
 async fn handle_export_specctra_dsn(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -1226,40 +1278,10 @@ async fn handle_export_specctra_dsn(
     let board_path = board_path
         .canonicalize()
         .with_context(|| format!("resolve board {}", board_path.display()))?;
-    // Custom rules are not carried to the router. A file whose every rule
-    // binds only pads, holes or silkscreen that routing never creates is
-    // accepted and bound to the manifest by its hash; any other is refused.
-    let custom_rules_path = board_path.with_extension("kicad_dru");
-    let mut router_invariant_rules = None;
-    if custom_rules_path.is_file() {
-        let text = std::fs::read_to_string(&custom_rules_path)
-            .with_context(|| format!("read {}", custom_rules_path.display()))?;
-        match super::custom_rules::router_invariant_rules(&text) {
-            Ok(names) => {
-                router_invariant_rules = Some(json!({
-                    "rules_sha256": crate::hex::sha256_hex(text.as_bytes()),
-                    "rules": names,
-                }));
-            }
-            Err(why) => {
-                return Ok(CallToolResult::error_kind(
-                    ToolErrorKind::HandlerError {
-                        reason: format!(
-                            "{}: {} ({why})",
-                            crate::specctra_ses::CUSTOM_RULES_NOT_CARRIED,
-                            custom_rules_path.display()
-                        ),
-                    },
-                    format!(
-                        "Specctra export refused: {}; native export cannot bypass this check \
-                         ({}: {why})",
-                        crate::specctra_ses::CUSTOM_RULES_NOT_CARRIED,
-                        custom_rules_path.display()
-                    ),
-                ));
-            }
-        }
-    }
+    let router_invariant_rules = match router_invariant_record(&board_path)? {
+        Ok(record) => record,
+        Err(refusal) => return Ok(refusal),
+    };
     let board_for_ipc = board_path.clone();
     let export = with_ipc(ctx.ipc_endpoint(), move |client| {
         let document = client.find_open_board(&board_for_ipc)?;
@@ -1393,15 +1415,7 @@ async fn handle_export_specctra_dsn(
 
     // Record the accepted custom rules and the file's hash, so the import
     // refuses a session once the rules file has changed.
-    let manifest_text = match &router_invariant_rules {
-        Some(record) => {
-            let mut manifest: serde_json::Value = serde_json::from_str(&export.manifest)
-                .context("parse the routing manifest to record its custom rules")?;
-            manifest["router_invariant_rules"] = record.clone();
-            serde_json::to_string_pretty(&manifest)?
-        }
-        None => export.manifest.clone(),
-    };
+    let manifest_text = manifest_with_rules(&export.manifest, router_invariant_rules.as_ref())?;
     let output_for_write = output_path.clone();
     let manifest_for_write = manifest_output_path.clone();
     let dsn_for_write = export.dsn.clone();

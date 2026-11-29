@@ -321,6 +321,7 @@ pub const OTHER_TOOLS: &[&str] = &[
     "place_component_array",
     "place_decoupling_caps",
     "plan_bga_fanout",
+    "plan_net_reroute",
     "refill_zones",
     "refine_placement_force_directed",
     "register_footprint_library",

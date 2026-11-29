@@ -235,6 +235,8 @@ mod tests {
                         "set_drc_severity/properties/severities" |
                         // Passed through to Freerouting; what it does not
                         // apply is read back and refused before routing.
+                        "plan_net_reroute/properties/router_settings" |
+                        "plan_net_reroute/properties/accept/properties/max_layer_increase_mm" |
                         "route_specctra_dsn/properties/router_settings" |
                         // The target tool's arguments; its own closed
                         // schema validates them before it runs.
